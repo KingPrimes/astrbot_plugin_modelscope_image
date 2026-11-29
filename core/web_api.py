@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import re
 import time
+from contextvars import Context
+from dataclasses import dataclass, field
 
 import aiohttp
 from astrbot.api.web import request
@@ -24,12 +27,61 @@ from .constants import (
     LORA_MAX_PER_CALL,
     MAX_IMAGE_BYTES,
     MODEL_ID_RE,
+    NEGATIVE_PROMPT_MAX_LEN,
     PLUGIN_NAME,
+    PROMPT_MAX_LEN,
 )
+from .model_catalog import (
+    CATALOG_PAGE_SIZE,
+    CATALOG_URL,
+    image_model_card,
+    image_model_versions,
+    model_card,
+    model_id,
+    search_catalog,
+)
+from .param_utils import workbench_size_presets
 
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
 
 _TRUE_WORDS = {"1", "true", "yes", "on", "是", "开"}
+_MODEL_VERSION_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_DRAFT_LIMITS = {
+    "prompt": PROMPT_MAX_LEN,
+    "negative_prompt": NEGATIVE_PROMPT_MAX_LEN,
+    "size": 32,
+    "steps": 32,
+    "guidance": 32,
+    "seed": 32,
+}
+
+
+@dataclass(slots=True)
+class _Workbench:
+    draft: dict = field(default_factory=dict)
+    revision: int = 0
+    job: dict | None = None
+    result: dict | None = None
+    task: asyncio.Task[None] | None = None
+
+
+def _read_draft(data: dict) -> dict:
+    raw = data.get("draft")
+    if not isinstance(raw, dict):
+        raise ValueError("工作台草稿格式无效")
+    draft = {}
+    for key, limit in _DRAFT_LIMITS.items():
+        value = raw.get(key, "")
+        if not isinstance(value, str) or len(value) > limit:
+            raise ValueError(f"工作台字段 {key} 格式或长度无效")
+        draft[key] = value
+    loras = raw.get("loras", [])
+    if not isinstance(loras, list) or len(loras) > LORA_MAX_PER_CALL or not all(
+        isinstance(alias, str) and len(alias) <= 16 for alias in loras
+    ):
+        raise ValueError("工作台 LoRA 选择无效")
+    draft["loras"] = loras
+    return draft
 
 
 def _ok(data: dict) -> dict:
@@ -62,7 +114,7 @@ def _sniff_mime(raw: bytes, fallback: str = "image/png") -> str:
 
 
 class ImageWebApi:
-    """插件页面的三个接口。"""
+    """文生图工作台的接口。"""
 
     # 页面允许改的键。只认这些，避免页面往配置里塞任意字段
     _EDITABLE: dict[str, type] = {
@@ -80,6 +132,8 @@ class ImageWebApi:
 
     def __init__(self, plugin) -> None:
         self.plugin = plugin
+        self._lora_scope: tuple[str, dict[str, str], float] | None = None
+        self._workbenches: dict[str, _Workbench] = {}
 
     def register(self, context) -> None:
         register = getattr(context, "register_web_api", None)
@@ -105,6 +159,18 @@ class ImageWebApi:
             "文生图页面：试画一张并返回图片",
         )
         register(
+            f"{PAGE_API_PREFIX}/workbench",
+            self.get_workbench,
+            ["GET"],
+            "文生图页面：恢复草稿、进度和图片",
+        )
+        register(
+            f"{PAGE_API_PREFIX}/workbench",
+            self.update_workbench,
+            ["POST"],
+            "文生图页面：保存草稿或启动后台出图",
+        )
+        register(
             f"{PAGE_API_PREFIX}/loras",
             self.get_loras,
             ["GET"],
@@ -120,8 +186,106 @@ class ImageWebApi:
             f"{PAGE_API_PREFIX}/loras/search",
             self.search_loras,
             ["POST"],
-            "文生图页面：按关键词搜索魔搭上的 LoRA 模型（尽力而为）",
+            "文生图页面：浏览与当前绘图模型同系列的 LoRA",
         )
+        register(
+            f"{PAGE_API_PREFIX}/models",
+            self.search_models,
+            ["POST"],
+            "文生图页面：浏览魔搭绘图主模型",
+        )
+        register(
+            f"{PAGE_API_PREFIX}/models/versions",
+            self.get_model_versions,
+            ["GET"],
+            "文生图页面：读取魔搭图片模型的版本分类",
+        )
+
+    async def search_models(self) -> dict:
+        return await self._search_image_catalog("Checkpoint")
+
+    async def search_loras(self) -> dict:
+        return await self._search_image_catalog("LoRA")
+
+    async def _get_lora_scope(self, active_model: str) -> dict[str, str] | None:
+        cached = self._lora_scope
+        if cached and cached[0] == active_model and cached[2] > time.monotonic():
+            return cached[1]
+
+        records, _ = await search_catalog(active_model, page_size=8)
+        for record in records:
+            if model_id(record).casefold() != active_model.casefold():
+                continue
+            card = model_card(record)
+            if card and (card["version"] or card["family"]):
+                scope = {
+                    "model_id": active_model,
+                    "version": card["version"],
+                    "version_name": card["version_name"],
+                    "family": card["family"],
+                    "family_name": card["family_name"],
+                }
+                self._lora_scope = (active_model, scope, time.monotonic() + 300)
+                return scope
+            break
+        return None
+
+    async def _search_image_catalog(self, model_type: str) -> dict:
+        data = await request.json(default={})
+        if not isinstance(data, dict):
+            return _err("模型查询参数需要是对象")
+        query = data.get("query", "")
+        version = data.get("version", "")
+        page = data.get("page", 1)
+        if not isinstance(query, str) or len(query) > 120:
+            return _err("搜索词最多 120 个字符")
+        if not isinstance(version, str) or (version and not _MODEL_VERSION_RE.fullmatch(version)):
+            return _err("模型版本格式无效")
+        if type(page) is not int or page < 1:
+            return _err("页码必须是正整数")
+
+        filters = {"aigc_type": model_type}
+        scope = None
+        scope_field = "version"
+        try:
+            if model_type == "LoRA":
+                active_model = self.plugin.model
+                scope = await self._get_lora_scope(active_model)
+                if not scope:
+                    return _err("魔搭目录未提供当前主模型的系列信息，可手动添加 LoRA。")
+                if scope["version"]:
+                    filters["sub_vision_foundation"] = scope["version"]
+                else:
+                    scope_field = "family"
+                    filters["vision_foundation"] = scope["family"]
+            elif version:
+                filters["sub_vision_foundation"] = version
+            models, has_more = await search_catalog(
+                query.strip(), page=page, page_size=CATALOG_PAGE_SIZE, filters=filters
+            )
+        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+            logger.warning("读取魔搭模型目录失败：%s", exc)
+            return _err("魔搭模型目录暂不可用，可手动填写模型 ID。")
+
+        items = [card for record in models if (card := image_model_card(record, model_type))]
+        result = {"items": items, "has_more": has_more}
+        if scope:
+            if scope["model_id"] != self.plugin.model:
+                return _err("当前绘图主模型已更改，请重新打开 LoRA 选择。")
+            result.update(
+                items=[card for card in items if card[scope_field] == scope[scope_field]],
+                scope=scope,
+                source=CATALOG_URL,
+            )
+        return _ok(result)
+
+    async def get_model_versions(self) -> dict:
+        try:
+            versions = await image_model_versions()
+        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+            logger.warning("读取魔搭模型版本失败：%s", exc)
+            return _err("魔搭模型版本暂不可用")
+        return _ok({"versions": versions})
 
     # ── GET config ───────────────────────────────────────
 
@@ -151,6 +315,7 @@ class ImageWebApi:
                     "preset_steps": p.p_steps,
                     "step_range": [p.step_min, p.step_max],
                     "size_range": [p.size_min, p.size_max],
+                    "size_presets": workbench_size_presets(p.p_size, p.size_min, p.size_max),
                     "preset_guidance": p.p_guidance,
                     "guidance_range": [p.guid_min, p.guid_max],
                     "negative_len": len(p.p_negative),
@@ -216,11 +381,82 @@ class ImageWebApi:
         logger.info("页面配置已保存并生效：%s", ", ".join(updated.keys()))
         return _ok({"saved": list(updated.keys())})
 
+    # ── 工作台草稿与后台出图 ──────────────────────────────
+
+    async def get_workbench(self) -> dict:
+        username = request.username
+        if not username:
+            return _err("请登录 AstrBot 控制台后打开工作台。")
+        state = self._workbenches.get(username)
+        if state is None:
+            return _ok({"draft": {}, "revision": 0, "job": None})
+        payload = {"draft": state.draft, "revision": state.revision, "job": state.job}
+        if state.result and str(state.result["id"]) != request.query.get("result_id"):
+            payload["result"] = state.result
+        return _ok(payload)
+
+    async def update_workbench(self) -> dict:
+        username = request.username
+        if not username:
+            return _err("请登录 AstrBot 控制台后打开工作台。")
+        data = await request.json(default={})
+        revision = data.get("revision") if isinstance(data, dict) else None
+        if type(revision) is not int or not 0 < revision < 2**53:
+            return _err("工作台草稿版本无效")
+        try:
+            draft = _read_draft(data)
+        except ValueError as exc:
+            return _err(str(exc))
+
+        state = self._workbenches.setdefault(username, _Workbench())
+        if revision > state.revision:
+            state.draft = draft
+            state.revision = revision
+        if data.get("generate") is not True:
+            return _ok({"revision": state.revision})
+        if not draft["prompt"].strip():
+            return _err("提示词不能为空")
+        if (state.task and not state.task.done()) or (state.job and state.job["id"] >= revision):
+            return _ok({"job": state.job})
+
+        state.job = {"id": revision, "status": "running", "started_at": time.time()}
+        inputs = {**draft, "lora_names": ",".join(draft["loras"])}
+        state.task = asyncio.create_task(
+            self._run_workbench(state, state.job, inputs), context=Context()
+        )
+        return _ok({"job": state.job})
+
+    async def _run_workbench(self, state: _Workbench, job: dict, inputs: dict) -> None:
+        try:
+            response = await self._generate_image(inputs)
+        except asyncio.CancelledError:
+            job.update(status="failed", message="出图任务已取消。")
+            raise
+        except Exception:  # noqa: BLE001
+            logger.exception("工作台后台出图失败")
+            job.update(status="failed", message="工作台出图失败，请查看插件日志。")
+        else:
+            if response["status"] == "ok":
+                state.result = {"id": job["id"], **response["data"]}
+                job["status"] = "succeeded"
+            else:
+                job.update(status="failed", message=response["message"])
+
+    async def close(self) -> None:
+        tasks = [state.task for state in self._workbenches.values() if state.task and not state.task.done()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._workbenches.clear()
+
     # ── POST generate ────────────────────────────────────
 
     async def generate(self) -> dict:
+        data = await request.json(default={})
+        return await self._generate_image(data if isinstance(data, dict) else {})
+
+    async def _generate_image(self, data: dict) -> dict:
         p = self.plugin
-        data = await request.json(default={}) or {}
 
         prompt = str(data.get("prompt", "") or "").strip()
         if not prompt:
@@ -374,69 +610,3 @@ class ImageWebApi:
             "LoRA 白名单已保存：%d 条（模型 %s）", len(cleaned), p.model
         )
         return _ok({"entries": cleaned})
-
-    async def search_loras(self) -> dict:
-        """在魔搭上按关键词搜索 LoRA 模型（尽力而为）。
-
-        使用魔搭模型库的搜索接口：
-            PUT https://modelscope.cn/api/v1/dolphin/models
-            body: {"PageSize":20,"PageNumber":1,"SortBy":"Default","Target":"",
-                    "SingleCriterion":[],"Name":<关键词>,"Criterion":[]}
-            响应路径：Data.Model.Models（是两层嵌套，不是 Data.Model 直接当列表）
-        接口是官网内部实现，失败时引导管理员手动填 Model-Id。
-        """
-        data = await request.json(default={}) or {}
-        query = str(data.get("query") or "").strip()
-        if not query:
-            return _err("请输入搜索关键词")
-
-        url = "https://modelscope.cn/api/v1/dolphin/models"
-        payload = {
-            "PageSize": 20,
-            "PageNumber": 1,
-            "SortBy": "Default",
-            "Target": "",
-            "SingleCriterion": [],
-            "Name": query,
-            "Criterion": [],
-        }
-        timeout = aiohttp.ClientTimeout(total=15)
-        try:
-            async with (
-                aiohttp.ClientSession(timeout=timeout) as session,
-                session.put(
-                    url, json=payload, headers={"Accept": "application/json"}
-                ) as resp,
-            ):
-                if resp.status != 200:
-                    return _err(
-                        f"魔搭搜索暂不可用（HTTP {resp.status}）。"
-                        "请在魔搭网页找到 LoRA 的 Model-Id 后用「手动添加」。"
-                    )
-                body = await resp.json()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("LoRA 搜索请求失败：%s", exc)
-            return _err(
-                f"魔搭搜索暂不可用（{type(exc).__name__}: {exc}）。"
-                "请在魔搭网页找到 LoRA 的 Model-Id 后用「手动添加」。"
-            )
-
-        models = ((body.get("Data") or {}).get("Model") or {}).get("Models")
-        if not isinstance(models, list):
-            return _err(
-                "魔搭搜索返回的数据结构变了（接口又改版了）。"
-                "请在魔搭网页找到 LoRA 的 Model-Id 后用「手动添加」。"
-            )
-
-        items = []
-        for m in models:
-            if not isinstance(m, dict):
-                continue
-            items.append(
-                {
-                    "model_id": str(m.get("Path", "") + "/" + m.get("Name", "")).strip("/"),
-                    "name": str(m.get("ChineseName") or m.get("Name") or ""),
-                    "downloads": m.get("Downloads", 0),
-                }
-            )
-        return _ok({"items": items, "source": url})

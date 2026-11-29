@@ -39,14 +39,14 @@
     "guidance_range": {
         "description": "引导系数（CFG）允许区间",
         "type": "string",
-        "default": "1.5-20",
-        "hint": "格式 最小值-最大值。魔搭官方文档范围是 1.5-20；部分 Turbo/加速类模型（如 Krea-2-Turbo）实测 CFG 低至 1.0 效果最好，可按需调窄或调宽。换模型后建议先用超范围值探一下真实边界。"
+        "default": "1-20",
+        "hint": "格式 最小值-最大值。默认允许 CFG 1.0，适用于支持低 CFG 的 Turbo 模型。可按当前模型的实际参数范围修改。"
     },
     "model_preset": {
         "description": "模型推荐参数（给 AI 参考的样本）",
         "type": "text",
-        "default": "{\n  \"steps\": 28,\n  \"guidance\": 5.5,\n  \"size\": \"832x1216\",\n  \"negative_prompt\": \"lowres, bad anatomy, bad hands, extra fingers, worst quality, low quality, jpeg artifacts, watermark, signature, blurry\",\n  \"notes\": \"WAI-illustrious 系列是 SDXL 动漫底模。guidance 建议 4-7，低于 4 容易跑偏、高于 8 画面发硬；steps 20-35 足够，超过 40 收益很小。竖版人像 832x1216、横版 1216x832、半身特写 1024x1024。提示词建议英文，质量词用 masterpiece, best quality。采样方法该接口不支持调整。\"\n}",
-        "hint": "这里填当前绘图模型的推荐参数，插件会在启动时把它注入到 draw 工具的描述里，AI 调参时会参考这段内容。\n\n两种写法都支持：\n【JSON 写法】能被程序解析出兜底值，不传参时就用这里的数值，notes 字段作为给 AI 的说明。字段：steps / guidance / size / negative_prompt / notes。\n【纯文本写法】整段原样给 AI 看，兜底值用内置默认（1024x1024 / 28 步 / CFG 5.5）。\n\n改完需要重启 AstrBot 或重载插件才生效。"
+        "default": "{\n  \"steps\": 8,\n  \"guidance\": 1,\n  \"size\": \"832x1216\",\n  \"negative_prompt\": \"lowres, bad anatomy, bad hands, extra fingers, worst quality, low quality, jpeg artifacts, watermark, signature, blurry\",\n  \"notes\": \"提示词建议使用英文。采样步数与引导系数可按当前模型调整。\"\n}",
+        "hint": "这里填当前绘图模型的推荐参数，插件会在启动时把它注入到 draw 工具的描述里，AI 调参时会参考这段内容。\n\n两种写法都支持：\n【JSON 写法】能被程序解析出兜底值，不传参时就用这里的数值，notes 字段作为给 AI 的说明。字段：steps / guidance / size / negative_prompt / notes。\n【纯文本写法】整段原样给 AI 看，兜底值用内置默认（1024x1024 / 8 步 / CFG 1）。\n\n改完需要重启 AstrBot 或重载插件才生效。"
     },
     "default_negative_prompt": {
         "description": "默认负向提示词",

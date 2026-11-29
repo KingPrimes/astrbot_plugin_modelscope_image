@@ -14,8 +14,10 @@ PLUGIN_NAME = "astrbot_plugin_modelscope_image"
 # 经 size_range / guidance_range / steps_range 三个配置项按模型调整，
 # 换模型后建议先用超范围值探一次真实边界。
 SIZE_MIN, SIZE_MAX = 64, 2048          # SD 系列默认区间（FLUX/Qwen-Image 等上限更窄）
-GUID_MIN, GUID_MAX = 1.5, 20.0         # 官方文档区间；部分 Turbo 类模型实测可以更低
+GUID_MIN, GUID_MAX = 1.0, 20.0         # 默认区间包含支持 CFG 1.0 的 Turbo 模型
 STEP_MIN, STEP_MAX = 1, 50             # 官方文档写 1-100，WAI-illustrious 实测上限 50
+DEFAULT_GUIDANCE = 1.0
+DEFAULT_STEPS = 8
 SEED_MAX = 2**31 - 1
 PROMPT_MAX_LEN = 2000
 NEGATIVE_PROMPT_MAX_LEN = 4000

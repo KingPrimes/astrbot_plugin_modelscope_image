@@ -7,7 +7,7 @@ import json
 import random
 import time
 from collections import deque
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import aiohttp
@@ -20,6 +20,8 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 from .core import logger, tool_schema
 from .core.cmd_parser import COMMAND_NAME, parse_command
 from .core.constants import (
+    DEFAULT_GUIDANCE,
+    DEFAULT_STEPS,
     GENERATE_MAX_ATTEMPTS,
     GUID_MAX,
     GUID_MIN,
@@ -53,9 +55,18 @@ from .core.param_utils import (
     parse_range,
 )
 
+if TYPE_CHECKING:
+    from .core.web_api import ImageWebApi
+
 _DRAW_CONVERSATION_ID = "modelscope_draw_conversation_id"
 _DRAW_FAILURE_CONTEXT_SECONDS = 10 * 60
 _DRAW_FAILURE_REPLY_TIMEOUT = 10
+_MISSING_API_KEY = "尚未配置魔搭 API 密钥，请在插件配置中填写并保存。"
+_LEGACY_PRESET_NOTES = (
+    "WAI-illustrious 系列是 SDXL 动漫底模。guidance 建议 4-7，低于 4 容易跑偏、高于 8 画面发硬；"
+    "steps 20-35 足够，超过 40 收益很小。竖版人像 832x1216、横版 1216x832、半身特写 1024x1024。"
+    "提示词建议英文，质量词用 masterpiece, best quality。采样方法该接口不支持调整。"
+)
 
 
 class ModelScopeImagePlugin(Star):
@@ -63,6 +74,7 @@ class ModelScopeImagePlugin(Star):
         super().__init__(context)
         # 保留原始配置对象，页面保存配置时要写回它
         self.config = config
+        self._update_legacy_defaults(config)
         self._load_config(config)
 
         # 后台出图任务的强引用集合，防止 asyncio.Task 在 pending 状态被 GC 回收
@@ -73,12 +85,45 @@ class ModelScopeImagePlugin(Star):
         self._patch_tool_schema()
 
         # 插件页面（配置 + 试画）的 API。注册失败不能拖累出图
+        self._web_api: ImageWebApi | None = None
         try:
             from .core.web_api import ImageWebApi
 
-            ImageWebApi(self).register(context)
+            self._web_api = ImageWebApi(self)
+            self._web_api.register(context)
         except Exception as exc:  # noqa: BLE001
             logger.warning("页面 API 注册失败：%s", exc)
+
+    async def terminate(self) -> None:
+        if self._web_api is not None:
+            await self._web_api.close()
+
+    @staticmethod
+    def _update_legacy_defaults(config: dict) -> None:
+        try:
+            preset = json.loads(config.get("model_preset") or "")
+        except (TypeError, ValueError):
+            return
+        if not isinstance(preset, dict) or (
+            preset.get("steps"), preset.get("guidance"), preset.get("notes")
+        ) != (28, 5.5, _LEGACY_PRESET_NOTES):
+            return
+
+        preset.update(
+            steps=DEFAULT_STEPS,
+            guidance=DEFAULT_GUIDANCE,
+            notes="提示词建议使用英文。采样步数与引导系数可按当前模型调整。",
+        )
+        updated = {"model_preset": json.dumps(preset, ensure_ascii=False, indent=2)}
+        if str(config.get("guidance_range") or "").strip() == "1.5-20":
+            updated["guidance_range"] = "1-20"
+        config.update(updated)
+        save = getattr(config, "save_config", None)
+        if save:
+            try:
+                save(updated)
+            except OSError as exc:
+                logger.warning("保存新版默认出图参数失败：%s", exc)
 
     def _load_config(self, config: dict) -> None:
         """把配置解析到实例属性。
@@ -100,8 +145,6 @@ class ModelScopeImagePlugin(Star):
             clamp_or_default(config.get("timeout_seconds"), 30, 3600, 280)
         )
 
-        if not self.api_key:
-            raise ValueError("API 密钥必须配置")
         if not self.model:
             raise ValueError("绘图模型必须配置")
         if not MODEL_ID_RE.match(self.model):
@@ -122,7 +165,7 @@ class ModelScopeImagePlugin(Star):
         self.size_min: int = max(1, int(size_lo))
         self.size_max: int = max(self.size_min, int(size_hi))
 
-        # ---- 引导系数区间：官方文档 1.5-20，部分 Turbo 类模型实测可以更低 ----
+        # ---- 引导系数区间 ----
         guid_lo, guid_hi = parse_range(config.get("guidance_range"), (GUID_MIN, GUID_MAX))
         self.guid_min: float = max(0.1, guid_lo)
         self.guid_max: float = max(self.guid_min, guid_hi)
@@ -136,11 +179,12 @@ class ModelScopeImagePlugin(Star):
         self.p_steps = int(
             clamp_or_default(
                 preset_vals.get("steps"), self.step_min, self.step_max,
-                min(28, self.step_max),
+                max(self.step_min, min(DEFAULT_STEPS, self.step_max)),
             )
         )
         self.p_guidance = clamp_or_default(
-            preset_vals.get("guidance"), self.guid_min, self.guid_max, 5.5
+            preset_vals.get("guidance"), self.guid_min, self.guid_max,
+            max(self.guid_min, min(DEFAULT_GUIDANCE, self.guid_max)),
         )
         self.p_negative = str(
             preset_vals.get("negative_prompt")
@@ -199,6 +243,10 @@ class ModelScopeImagePlugin(Star):
             raise ValueError(
                 f"提示词长度 {len(prompt)} 字符，超过接口上限 {PROMPT_MAX_LEN}，请精简后再试"
             )
+        if not self.api_key:
+            raise ValueError(_MISSING_API_KEY)
+        model, api_url, api_key = self.model, self.api_url, self.api_key
+        timeout_seconds = self.timeout_seconds
 
         try:
             seed_i = int(seed)
@@ -215,6 +263,7 @@ class ModelScopeImagePlugin(Star):
 
         # 与 seed 无关的参数先算好，重试时只换 seed，其他参数原样复用
         base = {
+            "model": model,
             "size": self._norm_size(size, self.p_size),
             "steps": int(clamp_or_default(steps, self.step_min, self.step_max, self.p_steps)),
             "guidance": round(
@@ -231,7 +280,7 @@ class ModelScopeImagePlugin(Star):
             if s.strip()
         ]
         loras_dict, skipped = select_loras(
-            requested, self._load_lora_store().get("entries", []), self.model
+            requested, self._load_lora_store().get("entries", []), model
         )
         if skipped:
             logger.info("忽略不在白名单中的 LoRA：%s", skipped)
@@ -243,9 +292,9 @@ class ModelScopeImagePlugin(Star):
         )
         base["loras"] = list(loras_dict.keys())
 
-        deadline = time.monotonic() + self.timeout_seconds
+        deadline = time.monotonic() + timeout_seconds
         # aiohttp 的 total 比自身 deadline 略大，保证插件自己的超时先触发（能给出友好提示）
-        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds + 15, sock_connect=30)
+        timeout = aiohttp.ClientTimeout(total=timeout_seconds + 15, sock_connect=30)
 
         # 显式钉了 seed（用户要复现某张图）就沿用，不偷偷换掉；
         # 没钉（seed=-1）时每次尝试都取新随机种子，避免同一个种子反复撞同一个失败。
@@ -258,7 +307,7 @@ class ModelScopeImagePlugin(Star):
             )
 
             payload = {
-                "model": self.model,
+                "model": model,
                 "prompt": prompt,
                 "size": used["size"],
                 "steps": used["steps"],
@@ -281,8 +330,7 @@ class ModelScopeImagePlugin(Star):
             try:
                 async with aiohttp.ClientSession(timeout=timeout) as session:
                     url = await submit_and_wait(
-                        session, self.api_url, self.api_key, payload,
-                        deadline, self.timeout_seconds,
+                        session, api_url, api_key, payload, deadline, timeout_seconds,
                     )
             except TimeoutError:
                 # 自己的 deadline 到了，或 aiohttp 整体超时：预算已花完，再试也只是再等一轮
@@ -486,6 +534,19 @@ class ModelScopeImagePlugin(Star):
                         "No scene description was given, so nothing was "
                         "drawn. Describe what to draw (subject, scene, "
                         "style) clearly, then call draw again."
+                    ),
+                },
+                ensure_ascii=False,
+            )
+        if not self.api_key:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "reason": "missing_api_key",
+                    "message": _MISSING_API_KEY,
+                    "instruction": (
+                        "Ask the user to configure the ModelScope API key in the plugin settings. "
+                        "Retry only after it has been configured."
                     ),
                 },
                 ensure_ascii=False,

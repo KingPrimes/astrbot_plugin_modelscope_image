@@ -55,6 +55,29 @@ def normalize_size(raw: Any, fallback: str, lo: int, hi: int) -> str:
     return f"{w}x{h}"
 
 
+def workbench_size_presets(default_size: str, lo: int, hi: int) -> list[dict[str, str]]:
+    """只展示当前尺寸区间内无需后端修正的预设。"""
+    ratios = ("4:5", "2:3", "9:16", "4:3", "3:2", "16:9", "2.35:1")
+    candidates = [
+        ("默认", default_size),
+        ("方形", ASPECT_MAP["1:1"]),
+        ("竖版人像", "832x1216"),
+        ("横版", "1216x832"),
+        *((ratio, ASPECT_MAP[ratio]) for ratio in ratios),
+    ]
+    if hi <= 1024:
+        candidates.extend([
+            ("4:3", "1024x768"), ("3:4", "768x1024"),
+            ("16:9", "1024x576"), ("9:16", "576x1024"),
+            ("方形", "768x768"), ("方形", "512x512"),
+        ])
+    presets = {}
+    for label, size in candidates:
+        if size and normalize_size(size, "", lo, hi) == size:
+            presets.setdefault(size, {"label": label, "value": size})
+    return list(presets.values())
+
+
 def parse_aspect(raw: Any) -> str:
     """比例说法 → 具体尺寸。认不出来返回空串，调用方自己回退默认值。
 
