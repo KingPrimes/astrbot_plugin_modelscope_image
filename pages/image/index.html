@@ -1,0 +1,758 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>文生图工作台</title>
+<!--
+  Bridge SDK 必须在这里显式引入。
+  框架默认把它插在 </body> 之前，那样会晚于页面脚本执行，
+  取 window.AstrBotPluginView 会拿到 undefined。
+-->
+<script src="/api/plugin/page/bridge-sdk.js"></script>
+<style>
+  :root {
+    --bg: #f5f6f8; --card: #fff; --border: #e3e5e9; --text: #1c1e21;
+    --muted: #6b7280; --accent: #4f46e5; --accent-soft: #eef2ff;
+    --danger: #dc2626; --ok: #059669; --warn: #d97706;
+    --shadow: 0 1px 3px rgba(16,24,40,.07), 0 1px 2px rgba(16,24,40,.05);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16181d; --card: #1e2127; --border: #2e323a; --text: #e6e8ec;
+      --muted: #9aa1ad; --accent: #818cf8; --accent-soft: #262a3d;
+      --danger: #f87171; --ok: #34d399; --warn: #fbbf24;
+      --shadow: 0 1px 3px rgba(0,0,0,.3), 0 1px 2px rgba(0,0,0,.2);
+    }
+  }
+  /* AstrBot 仪表盘的明暗主题是手动切换的，用 data-theme 属性下发，
+     不一定跟随系统的 prefers-color-scheme，这里要显式响应并且优先级更高 */
+  :root[data-theme="dark"] {
+    --bg: #16181d; --card: #1e2127; --border: #2e323a; --text: #e6e8ec;
+    --muted: #9aa1ad; --accent: #818cf8; --accent-soft: #262a3d;
+    --danger: #f87171; --ok: #34d399; --warn: #fbbf24;
+    --shadow: 0 1px 3px rgba(0,0,0,.3), 0 1px 2px rgba(0,0,0,.2);
+  }
+  :root[data-theme="light"] {
+    --bg: #f5f6f8; --card: #fff; --border: #e3e5e9; --text: #1c1e21;
+    --muted: #6b7280; --accent: #4f46e5; --accent-soft: #eef2ff;
+    --danger: #dc2626; --ok: #059669; --warn: #d97706;
+    --shadow: 0 1px 3px rgba(16,24,40,.07), 0 1px 2px rgba(16,24,40,.05);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px; background: var(--bg); color: var(--text);
+    font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+          "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+  .wrap { max-width: 820px; margin: 0 auto; }
+  h1 { font-size: 18px; margin: 0 0 4px; font-weight: 600; }
+  .sub { color: var(--muted); font-size: 12px; margin-bottom: 16px; }
+
+  /* ── Tab 导航 ── */
+  .tabs {
+    display: flex; gap: 4px; background: var(--card); border: 1px solid var(--border);
+    border-radius: 12px; padding: 4px; margin-bottom: 14px; box-shadow: var(--shadow);
+  }
+  .tab {
+    flex: 1; display: flex; align-items: center; justify-content: center; gap: 5px;
+    padding: 9px 6px; border: 0; border-radius: 9px; background: transparent;
+    color: var(--muted); font: inherit; font-size: 13px; font-weight: 500;
+    cursor: pointer; transition: background .15s, color .15s;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+  }
+  @media (max-width: 480px) { .tab { font-size: 12px; gap: 4px; } }
+  .tab svg { flex-shrink: 0; }
+  .tab:hover { color: var(--text); background: var(--accent-soft); }
+  .tab.active { background: var(--accent); color: #fff; }
+  .panel { display: none; }
+  .panel.active { display: block; animation: fadeIn .16s ease; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
+
+  .card {
+    background: var(--card); border: 1px solid var(--border); box-shadow: var(--shadow);
+    border-radius: 12px; padding: 18px; margin-bottom: 14px;
+  }
+  .card h2 {
+    font-size: 13px; font-weight: 600; margin: 0 0 14px; color: var(--muted);
+    letter-spacing: .04em; text-transform: uppercase;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .well {
+    background: var(--bg); border: 1px dashed var(--border); border-radius: 10px;
+    padding: 12px; margin-top: 12px;
+  }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 14px; }
+  .grid .full { grid-column: 1 / -1; }
+  @media (max-width: 580px) { .grid { grid-template-columns: 1fr; } }
+  .field { display: block; }
+  .field > span {
+    display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px;
+  }
+  .field > span em {
+    font-style: normal; color: var(--accent); font-size: 11px; margin-left: 4px;
+  }
+  textarea, input, select {
+    width: 100%; font: inherit; color: var(--text); background: var(--card);
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+    outline: none; transition: border-color .12s, box-shadow .12s;
+  }
+  textarea:focus, input:focus, select:focus {
+    border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  textarea { resize: vertical; min-height: 76px; }
+  textarea.tall { min-height: 132px; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+  .row-inline { display: flex; gap: 8px; align-items: center; min-width: 0; }
+  .row-inline > span { min-width: 0; overflow-wrap: anywhere; }
+  .row-inline input { flex: 1; }
+  .lora-row {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    padding: 8px; margin-bottom: 6px; border-radius: 8px; transition: background .12s;
+  }
+  .lora-row:hover { background: var(--accent-soft); }
+  .lora-row .lora-f { flex: 1 1 110px; min-width: 0; }
+  .lora-row .lora-f-num { flex: 0 1 70px; min-width: 60px; }
+  .lora-row input[type="checkbox"] { flex: 0 0 auto; width: auto; }
+  .lora-row button { flex: 0 0 auto; }
+  .search-result-row { border-radius: 8px; padding: 6px 8px; transition: background .12s; }
+  .search-result-row:hover { background: var(--accent-soft); }
+  .chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 7px; }
+  .chip {
+    padding: 4px 11px; border-radius: 999px; cursor: pointer;
+    border: 1px solid var(--border); background: transparent; color: var(--text);
+    font: inherit; font-size: 12px; transition: .12s;
+  }
+  .chip:hover { border-color: var(--accent); }
+  .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .switch { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+  .switch input { width: auto; }
+  button.primary {
+    width: 100%; margin-top: 14px; padding: 12px; border: 0; border-radius: 9px;
+    cursor: pointer; background: var(--accent); color: #fff;
+    font: inherit; font-weight: 600; transition: filter .15s, transform .1s, box-shadow .15s;
+    box-shadow: 0 1px 2px rgba(79,70,229,.25);
+  }
+  button.primary:hover:not(:disabled) {
+    filter: brightness(1.08); transform: translateY(-1px);
+    box-shadow: 0 6px 14px rgba(79,70,229,.3);
+  }
+  button.primary:active:not(:disabled) { transform: translateY(0); }
+  button.primary:disabled { opacity: .55; cursor: default; transform: none; box-shadow: none; }
+  button.ghost {
+    padding: 5px 12px; border-radius: 7px; cursor: pointer;
+    border: 1px solid var(--border); background: transparent;
+    color: var(--muted); font: inherit; font-size: 12px; transition: .12s;
+  }
+  button.ghost:hover { border-color: var(--accent); color: var(--accent); }
+  .meta { font-size: 12px; color: var(--muted); margin-top: 10px; line-height: 1.7; }
+  .meta.ok { color: var(--ok); }
+  .meta.err { color: var(--danger); }
+  .meta.busy { color: var(--warn); }
+  .spinner {
+    display: inline-block; width: 11px; height: 11px; margin-right: 6px;
+    border: 2px solid currentColor; border-right-color: transparent;
+    border-radius: 50%; vertical-align: -1px; animation: spin .7s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .result-img {
+    display: block; max-width: 100%; margin: 14px auto 0;
+    border-radius: 10px; border: 1px solid var(--border); box-shadow: var(--shadow);
+  }
+  pre {
+    margin: 10px 0 0; padding: 10px; border-radius: 8px; background: var(--bg);
+    border: 1px solid var(--border); font-size: 11px; line-height: 1.55;
+    white-space: pre-wrap; word-break: break-all; color: var(--muted);
+  }
+  .hidden { display: none; }
+  .hint-inline { font-size: 11px; color: var(--muted); margin-top: 4px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>文生图工作台</h1>
+  <div class="sub">改配置、试画，不用重启机器人</div>
+
+  <nav class="tabs" id="tabs">
+    <button class="tab" data-tab="test" type="button">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M12 2l1.8 6.2L20 10l-6.2 1.8L12 18l-1.8-6.2L4 10l6.2-1.8L12 2z"/></svg>
+      试画
+    </button>
+    <button class="tab" data-tab="config" type="button">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <line x1="4" y1="6" x2="20" y2="6"/><circle cx="9" cy="6" r="2" fill="currentColor" stroke="none"/>
+        <line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2" fill="currentColor" stroke="none"/>
+        <line x1="4" y1="18" x2="20" y2="18"/><circle cx="7" cy="18" r="2" fill="currentColor" stroke="none"/>
+      </svg>
+      配置
+    </button>
+    <button class="tab" data-tab="lora" type="button">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>
+      </svg>
+      LoRA 白名单
+    </button>
+  </nav>
+
+  <!-- 试画 -->
+  <section class="panel" data-panel="test">
+    <div class="card">
+      <h2>试画</h2>
+
+      <label class="field">
+        <span>提示词（英文效果最好）</span>
+        <textarea id="prompt" placeholder="masterpiece, best quality, 1girl, black hoodie, cat ears, looking at viewer, street background"></textarea>
+      </label>
+
+      <label class="field" style="margin-top:12px">
+        <span>尺寸 <em>点快捷按钮或直接改</em></span>
+        <input id="size" placeholder="832x1216">
+        <div class="chips" id="size_chips"></div>
+      </label>
+
+      <div class="grid" style="margin-top:12px">
+        <label class="field">
+          <span>步数 <em id="steps_hint"></em></span>
+          <input id="steps" type="number" min="1" step="1" placeholder="28">
+        </label>
+        <label class="field">
+          <span>CFG（引导系数） <em id="guidance_hint"></em></span>
+          <input id="guidance" type="number" min="1.5" max="20" step="0.5" placeholder="5.5">
+        </label>
+        <label class="field">
+          <span>种子 <em>-1 = 随机</em></span>
+          <input id="seed" type="number" step="1" placeholder="-1">
+        </label>
+      </div>
+
+      <label class="field" style="margin-top:12px">
+        <span>负向提示词 <em>已预填当前默认值，可直接改；清空则用配置里的默认值</em></span>
+        <textarea id="negative" rows="2" placeholder="lowres, bad anatomy, bad hands, ..."></textarea>
+      </label>
+
+      <div class="field" style="margin-top:12px">
+        <span>LoRA <em id="test_lora_hint"></em></span>
+        <div class="chips" id="test_lora_chips"></div>
+      </div>
+
+      <button class="primary" id="go">生成图片</button>
+      <div class="meta" id="meta"></div>
+      <img id="preview" class="result-img hidden" alt="生成结果">
+      <pre id="params" class="hidden"></pre>
+    </div>
+  </section>
+
+  <!-- 配置 -->
+  <section class="panel" data-panel="config">
+    <div class="card">
+      <h2>配置 <button class="ghost" id="save">保存</button></h2>
+      <div class="grid">
+        <label class="field full">
+          <span>接口地址</span>
+          <input id="c_api_url" placeholder="https://api-inference.modelscope.cn/">
+        </label>
+
+        <label class="field full">
+          <span>API Key <em>留空表示不修改</em></span>
+          <input id="c_api_key" type="password" autocomplete="new-password" placeholder="点击后输入新密钥">
+        </label>
+
+        <label class="field full">
+          <span>绘图模型 ID</span>
+          <input id="c_model" placeholder="HingXuan/WAI-illustrious-SDXL-v17">
+        </label>
+
+        <label class="field">
+          <span>默认尺寸</span>
+          <input id="c_size" placeholder="832x1216">
+        </label>
+
+        <label class="field">
+          <span>步数允许区间</span>
+          <input id="c_steps_range" placeholder="1-50">
+        </label>
+
+        <label class="field">
+          <span>尺寸允许区间（单边像素）</span>
+          <input id="c_size_range" placeholder="64-2048">
+        </label>
+
+        <label class="field">
+          <span>引导系数允许区间</span>
+          <input id="c_guidance_range" placeholder="1.5-20">
+        </label>
+
+        <label class="field">
+          <span>单次出图超时（秒）</span>
+          <input id="c_timeout" type="number" min="30" max="3600" step="10">
+        </label>
+
+        <label class="field">
+          <span>回显实际参数</span>
+          <div class="switch" style="padding-top:6px">
+            <input id="c_show_params" type="checkbox">
+            <span style="color:var(--muted);font-size:12px">出图时先发一行「尺寸｜步数｜CFG｜seed」</span>
+          </div>
+        </label>
+
+        <label class="field full">
+          <span>模型推荐参数 <em>JSON 或纯文本，会注入到 draw 工具描述</em></span>
+          <textarea id="c_preset" class="tall" placeholder='{"steps": 28, "guidance": 5.5, "size": "832x1216", "notes": "..."}'></textarea>
+          <div class="hint-inline">JSON 写法能被解析出兜底值；notes 字段是给 AI 看的说明</div>
+        </label>
+
+        <label class="field full">
+          <span>默认负向提示词 <em>推荐参数里没写 negative_prompt 时用这个</em></span>
+          <textarea id="c_negative" placeholder="lowres, bad anatomy, bad hands, ..."></textarea>
+        </label>
+      </div>
+      <div class="meta" id="cfg_meta"></div>
+    </div>
+  </section>
+
+  <!-- LoRA 白名单 -->
+  <section class="panel" data-panel="lora">
+    <div class="card">
+      <h2>LoRA 白名单 <button class="ghost" id="lora_save">保存</button></h2>
+      <div class="meta" id="lora_meta"></div>
+      <div id="lora_list" style="margin-top:8px"></div>
+
+      <div class="well">
+        <div class="grid">
+          <label class="field"><span>LoRA Model-Id <em>作者/名称</em></span>
+            <input id="lora_id" placeholder="someone/my-style-lora"></label>
+          <label class="field"><span>风格短名（给 AI 看，≤16 字）</span>
+            <input id="lora_alias" placeholder="赛博朋克风格"></label>
+          <label class="field"><span>默认权重</span>
+            <input id="lora_weight" type="number" step="0.05" min="0.05" max="1" value="1.0"></label>
+          <label class="field"><span>备注（给 AI 的适用场景说明）</span>
+            <input id="lora_note" placeholder="霓虹色调，适合夜景街道"></label>
+        </div>
+        <div class="row-inline" style="margin-top:10px">
+          <button class="ghost" id="lora_add">添加到列表</button>
+          <button class="ghost" id="lora_search">搜索魔搭（实验）</button>
+          <span class="hint-inline">单张图最多叠加 3 个；多选权重自动归一化；白名单外的 LoRA 对 AI 不可见</span>
+        </div>
+        <div id="lora_search_box" class="hidden" style="margin-top:10px">
+          <div class="row-inline">
+            <input id="lora_query" placeholder="搜索关键词，如 cyberpunk">
+            <button class="ghost" id="lora_search_go">搜</button>
+          </div>
+          <div id="lora_results" style="margin-top:8px"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id);
+  let bridge = window.AstrBotPluginView || window.AstrBotPluginPage || null;
+  let stepMin = 1, stepMax = 50;
+  let guidMin = 1.5, guidMax = 20;
+  let timer = null, startedAt = 0;
+  let currentModel = '';
+  let selectedTestLoras = [];
+
+  const SIZE_PRESETS = [
+    { label: '竖版人像 832×1216', value: '832x1216' },
+    { label: '横版 1216×832', value: '1216x832' },
+    { label: '方形 1024×1024', value: '1024x1024' },
+  ];
+
+  // ── Tab 切换 ────────────────────────────────────────
+  const TAB_STORAGE_KEY = 'astrbot_plugin_modelscope_image_active_tab';
+
+  function showTab(name) {
+    document.querySelectorAll('.tab').forEach((t) => {
+      t.classList.toggle('active', t.dataset.tab === name);
+    });
+    document.querySelectorAll('.panel').forEach((p) => {
+      p.classList.toggle('active', p.dataset.panel === name);
+    });
+    try { localStorage.setItem(TAB_STORAGE_KEY, name); } catch (_) {}
+  }
+
+  function unwrap(resp) {
+    if (resp && resp.status === 'ok' && Object.prototype.hasOwnProperty.call(resp, 'data')) {
+      return resp.data;
+    }
+    if (resp && resp.status === 'error') {
+      throw new Error(resp.message || '请求失败');
+    }
+    return resp || {};
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => (
+      { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+    ));
+  }
+
+  function setMeta(el, msg, kind) {
+    const node = $(el);
+    node.textContent = msg;
+    node.className = 'meta' + (kind ? ' ' + kind : '');
+  }
+
+  function renderSizeChips() {
+    const box = $('size_chips');
+    box.innerHTML = '';
+    SIZE_PRESETS.forEach((p) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'chip' + ($('size').value === p.value ? ' on' : '');
+      b.textContent = p.label;
+      b.onclick = () => {
+        $('size').value = p.value;
+        renderSizeChips();
+      };
+      box.appendChild(b);
+    });
+  }
+
+  // ── 配置 ────────────────────────────────────────────
+  async function loadConfig() {
+    try {
+      const c = unwrap(await bridge.apiGet('page/config', {}));
+      $('c_api_url').value = c.api_url || '';
+      $('c_api_key').value = '';
+      $('c_api_key').placeholder = c.has_key
+        ? ('已配置 ' + (c.api_key_masked || '') + '，留空不改')
+        : '还没配置，请填写';
+      $('c_model').value = c.model || '';
+      $('c_size').value = c.size || '';
+      $('c_steps_range').value = c.steps_range || '';
+      $('c_size_range').value = c.size_range || '';
+      $('c_guidance_range').value = c.guidance_range || '';
+      $('c_timeout').value = c.timeout_seconds ?? 280;
+      $('c_show_params').checked = !!c.show_params;
+      $('c_preset').value = c.model_preset || '';
+      $('c_negative').value = c.default_negative_prompt || '';
+
+      const eff = c.effective || {};
+      if (Array.isArray(eff.step_range) && eff.step_range.length === 2) {
+        stepMin = eff.step_range[0];
+        stepMax = eff.step_range[1];
+      }
+      $('steps').min = stepMin;
+      $('steps').max = stepMax;
+      $('steps_hint').textContent = '（' + stepMin + '~' + stepMax + '）';
+
+      if (Array.isArray(eff.guidance_range) && eff.guidance_range.length === 2) {
+        guidMin = eff.guidance_range[0];
+        guidMax = eff.guidance_range[1];
+      }
+      $('guidance').min = guidMin;
+      $('guidance').max = guidMax;
+      $('guidance_hint').textContent = '（' + guidMin + '~' + guidMax + '）';
+
+      // 试画区的默认值取「解析后实际生效」的那套
+      if (!$('size').value) $('size').value = eff.preset_size || eff.default_size || '';
+      $('steps').placeholder = eff.preset_steps ?? 28;
+      $('guidance').placeholder = eff.preset_guidance ?? 5.5;
+      // 预填实际生效的负向提示词，方便直接看、直接改；已经手动改过的不覆盖
+      if (!$('negative').value) $('negative').value = eff.negative_prompt || '';
+      renderSizeChips();
+    } catch (e) {
+      setMeta('cfg_meta', '读配置失败：' + e.message, 'err');
+    }
+  }
+
+  async function saveConfig() {
+    const btn = $('save');
+    btn.disabled = true;
+    setMeta('cfg_meta', '保存中…');
+    try {
+      const body = {
+        api_url: $('c_api_url').value.trim(),
+        model: $('c_model').value.trim(),
+        size: $('c_size').value.trim(),
+        steps_range: $('c_steps_range').value.trim(),
+        size_range: $('c_size_range').value.trim(),
+        guidance_range: $('c_guidance_range').value.trim(),
+        model_preset: $('c_preset').value,
+        default_negative_prompt: $('c_negative').value.trim(),
+        timeout_seconds: Number($('c_timeout').value),
+        show_params: $('c_show_params').checked,
+      };
+      const key = $('c_api_key').value.trim();
+      if (key) body.api_key = key;
+
+      const r = unwrap(await bridge.apiPost('page/config', body));
+      setMeta('cfg_meta', '已保存：' + (r.saved || []).join('、') + ' · 立即生效', 'ok');
+      await loadConfig();
+    } catch (e) {
+      setMeta('cfg_meta', '保存失败：' + e.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+
+  // ── LoRA 管理 ────────────────────────────────────────
+  let loraEntries = [];
+
+  function setLoraMeta(msg, kind) {
+    const el = $('lora_meta');
+    el.textContent = msg;
+    el.className = 'meta' + (kind ? ' ' + kind : '');
+  }
+
+  async function loadLoras() {
+    try {
+      const d = unwrap(await bridge.apiGet('page/loras', {}));
+      loraEntries = d.entries || [];
+      currentModel = d.model || '';
+      renderLoras();
+      renderTestLoraChips();
+      setLoraMeta(
+        '当前模型：' + (d.model || '（未知）') +
+        '｜单次最多叠加 ' + d.max_per_call + ' 个｜白名单上限 ' + d.max_entries + ' 条',
+        ''
+      );
+    } catch (e) {
+      setLoraMeta('读取失败：' + e.message, 'err');
+    }
+  }
+
+  function renderLoras() {
+    const box = $('lora_list');
+    if (!loraEntries.length) {
+      box.innerHTML = '<div class="hint-inline">白名单为空。AI 将完全看不到 LoRA 参数，等价于不使用。</div>';
+      return;
+    }
+    box.innerHTML = loraEntries.map((e, i) => `
+      <div class="lora-row">
+        <input type="checkbox" ${e.enabled ? 'checked' : ''} onchange="toggleLora(${i}, this.checked)" title="启用/停用">
+        <input class="lora-f" value="${escapeHtml(e.alias || '')}" onchange="editLora(${i}, 'alias', this.value)" title="风格短名">
+        <input class="lora-f" value="${escapeHtml(e.model_id || '')}" style="flex-grow:2" onchange="editLora(${i}, 'model_id', this.value)" title="Model-Id">
+        <input type="number" class="lora-f-num" step="0.05" min="0.05" max="1" value="${e.default_weight ?? 1}" onchange="editLora(${i}, 'default_weight', Number(this.value))" title="默认权重">
+        <input class="lora-f" value="${escapeHtml(e.note || '')}" placeholder="备注" onchange="editLora(${i}, 'note', this.value)">
+        <button class="ghost" onclick="delLora(${i})">删</button>
+      </div>`).join('');
+  }
+
+  // 试画区的 LoRA 选择：只给「启用 + 匹配当前模型」的白名单条目，
+  // 和实际出图时 select_loras() 的筛选逻辑保持一致，避免选了也不生效。
+  function renderTestLoraChips() {
+    const box = $('test_lora_chips');
+    const hint = $('test_lora_hint');
+    const usable = loraEntries.filter((e) => e.enabled && e.base_model === currentModel);
+    selectedTestLoras = selectedTestLoras.filter((a) => usable.some((e) => e.alias === a));
+
+    if (!usable.length) {
+      box.innerHTML = '<span class="hint-inline">当前模型没有可用的 LoRA，去「LoRA 白名单」页签添加</span>';
+      hint.textContent = '';
+      return;
+    }
+    hint.textContent = '最多选 3 个，不选则不用（已选 ' + selectedTestLoras.length + '/3）';
+    box.innerHTML = '';
+    usable.forEach((e) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'chip' + (selectedTestLoras.includes(e.alias) ? ' on' : '');
+      b.textContent = e.alias;
+      b.title = e.note || e.model_id;
+      b.onclick = () => {
+        const idx = selectedTestLoras.indexOf(e.alias);
+        if (idx >= 0) {
+          selectedTestLoras.splice(idx, 1);
+        } else if (selectedTestLoras.length >= 3) {
+          setMeta('meta', '最多同时选 3 个 LoRA', 'err');
+          return;
+        } else {
+          selectedTestLoras.push(e.alias);
+        }
+        renderTestLoraChips();
+      };
+      box.appendChild(b);
+    });
+  }
+
+  window.toggleLora = (i, v) => { loraEntries[i].enabled = !!v; };
+  window.editLora = (i, k, v) => { loraEntries[i][k] = v; };
+  window.delLora = (i) => { loraEntries.splice(i, 1); renderLoras(); };
+
+  async function saveLoras() {
+    try {
+      const d = unwrap(await bridge.apiPost('page/loras', { entries: loraEntries }));
+      loraEntries = d.entries || [];
+      renderLoras();
+      renderTestLoraChips();
+      setLoraMeta('已保存 ' + loraEntries.length + ' 条，draw 工具描述已同步刷新', 'ok');
+    } catch (e) {
+      setLoraMeta('保存失败：' + e.message, 'err');
+    }
+  }
+
+  async function addLora() {
+    const id = $('lora_id').value.trim();
+    const alias = $('lora_alias').value.trim();
+    if (!id || !alias) { setLoraMeta('Model-Id 和风格短名都要填', 'err'); return; }
+    loraEntries.push({
+      model_id: id,
+      alias: alias,
+      base_model: '',
+      default_weight: Number($('lora_weight').value || 1),
+      note: $('lora_note').value.trim(),
+      enabled: true,
+    });
+    $('lora_id').value = '';
+    $('lora_alias').value = '';
+    $('lora_note').value = '';
+    renderLoras();
+    setLoraMeta('已加入列表，记得点「保存」', '');
+  }
+
+  async function searchLoras() {
+    const q = $('lora_query').value.trim();
+    if (!q) return;
+    const box = $('lora_results');
+    box.textContent = '搜索中…';
+    try {
+      const d = unwrap(await bridge.apiPost('page/loras/search', { query: q }));
+      const items = d.items || [];
+      if (!items.length) { box.textContent = '没有结果'; return; }
+      box.innerHTML = items.map((m, i) => `
+        <div class="row-inline search-result-row">
+          <span style="flex:1;font-size:12px">
+            ${escapeHtml(m.name || m.model_id)}
+            <span style="color:var(--muted)">${escapeHtml(m.model_id)}（↓${escapeHtml(String(m.downloads ?? '?'))}）</span>
+          </span>
+          <button class="ghost" onclick="pickLora(${i})">加入</button>
+        </div>`).join('');
+      window._loraCandidates = items;
+    } catch (e) {
+      box.textContent = '搜索失败：' + e.message;
+    }
+  }
+
+  window.pickLora = (i) => {
+    const m = (window._loraCandidates || [])[i];
+    if (!m) return;
+    loraEntries.push({
+      model_id: m.model_id,
+      alias: String(m.name || m.model_id).slice(0, 16),
+      base_model: '',
+      default_weight: 1,
+      note: '',
+      enabled: true,
+    });
+    renderLoras();
+    setLoraMeta('已加入列表，记得点「保存」', '');
+  };
+
+  // ── 试画 ────────────────────────────────────────────
+  function tick() {
+    const sec = Math.floor((Date.now() - startedAt) / 1000);
+    const node = $('meta');
+    node.innerHTML = '<span class="spinner"></span>生成中… 已等待 ' + sec + ' 秒（魔搭那边排队 + 采样，常见 30~90 秒）';
+    node.className = 'meta busy';
+  }
+
+  async function generate() {
+    const prompt = $('prompt').value.trim();
+    if (!prompt) { setMeta('meta', '先写提示词', 'err'); return; }
+
+    const btn = $('go');
+    btn.disabled = true;
+    btn.textContent = '生成中…';
+    startedAt = Date.now();
+    tick();
+    timer = setInterval(tick, 1000);
+    $('params').classList.add('hidden');
+
+    try {
+      const data = unwrap(await bridge.apiPost('page/generate', {
+        prompt: prompt,
+        size: $('size').value.trim(),
+        steps: Number($('steps').value || 0),
+        guidance: Number($('guidance').value || 0),
+        seed: $('seed').value === '' ? -1 : Number($('seed').value),
+        negative_prompt: $('negative').value.trim(),
+        lora_names: selectedTestLoras.join(','),
+      }));
+
+      const img = $('preview');
+      img.src = 'data:' + (data.mime || 'image/png') + ';base64,' + data.image_b64;
+      img.classList.remove('hidden');
+
+      const p = data.params || {};
+      setMeta(
+        'meta',
+        '完成 · ' + (data.bytes / 1024).toFixed(0) + ' KB · ' + (data.elapsed_ms / 1000).toFixed(1) + ' 秒',
+        'ok'
+      );
+
+      const box = $('params');
+      box.textContent =
+        '实际参数：' + p.size + '｜' + p.steps + ' 步｜CFG ' + p.guidance + '｜seed ' + p.seed + '\n' +
+        '负向词：' + ((p.negative_prompt || '').slice(0, 160) || '（无）') + '\n' +
+        'LoRA：' + ((p.loras && p.loras.length) ? p.loras.join(' + ') : '（无）') + '\n' +
+        '临时地址：' + (data.source_url || '');
+      box.classList.remove('hidden');
+    } catch (e) {
+      setMeta('meta', '失败：' + e.message, 'err');
+    } finally {
+      clearInterval(timer);
+      timer = null;
+      btn.disabled = false;
+      btn.textContent = '生成图片';
+    }
+  }
+
+  // ── 启动 ────────────────────────────────────────────
+  function waitBridge(timeoutMs) {
+    const pick = () => window.AstrBotPluginView || window.AstrBotPluginPage || null;
+    const now = pick();
+    if (now) return Promise.resolve(now);
+    return new Promise((resolve) => {
+      const started = Date.now();
+      const t = setInterval(() => {
+        const found = pick();
+        if (found || Date.now() - started >= timeoutMs) {
+          clearInterval(t);
+          resolve(found);
+        }
+      }, 60);
+    });
+  }
+
+  async function boot() {
+    renderSizeChips();
+
+    document.querySelectorAll('.tab').forEach((t) => {
+      t.addEventListener('click', () => showTab(t.dataset.tab));
+    });
+    let initialTab = 'test';
+    try { initialTab = localStorage.getItem(TAB_STORAGE_KEY) || 'test'; } catch (_) {}
+    if (!document.querySelector('.panel[data-panel="' + initialTab + '"]')) initialTab = 'test';
+    showTab(initialTab);
+
+    $('save').addEventListener('click', saveConfig);
+    $('go').addEventListener('click', generate);
+    $('lora_save').addEventListener('click', saveLoras);
+    $('lora_add').addEventListener('click', addLora);
+    $('lora_search').addEventListener('click', () => $('lora_search_box').classList.toggle('hidden'));
+    $('lora_search_go').addEventListener('click', searchLoras);
+    loadLoras();
+    $('size').addEventListener('input', renderSizeChips);
+    $('prompt').addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') generate();
+    });
+
+    bridge = bridge || (await waitBridge(4000));
+    if (!bridge) {
+      setMeta('cfg_meta', 'Bridge 未注入：请从 AstrBot 插件的「页面」入口打开本页', 'err');
+      return;
+    }
+    try { if (bridge.ready) await bridge.ready(); } catch (_) {}
+    await loadConfig();
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>

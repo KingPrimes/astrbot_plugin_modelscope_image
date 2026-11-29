@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+
+# playwright-cli 调试产物（和插件本身无关）
+.playwright/
+.playwright-cli/
+
+# 本地开发/测试工具缓存
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+/tests
+requirements-dev.txt

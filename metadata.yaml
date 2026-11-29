@@ -1,0 +1,9 @@
+name: astrbot_plugin_modelscope_image
+desc: 接入魔搭社区文生图模型，AI 可自主调节尺寸/步数/引导系数/种子/负向提示词。自带工作台页面，可改配置、试画。
+help: 用 /mdi <提示词> 直接出图；也可以在对话里描述需求，由 LLM 自动调参出图
+version: v1.0.0
+author: KingPrimes
+repo: 
+pages:
+  - name: image
+    title: 文生图工作台
