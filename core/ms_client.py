@@ -11,13 +11,24 @@ import time
 
 import aiohttp
 
+_CONTENT_REJECTION = "input data may contain inappropriate content"
+
 
 class GenerateError(RuntimeError):
     """出图失败。retryable=True 表示换一次重试有机会成功（服务端抖动、连接中断）。"""
 
-    def __init__(self, message: str, retryable: bool = False):
+    def __init__(
+        self,
+        message: str,
+        retryable: bool = False,
+        *,
+        http_status: int | None = None,
+        content_rejected: bool = False,
+    ):
         super().__init__(message)
-        self.retryable = retryable
+        self.http_status = http_status
+        self.content_rejected = content_rejected
+        self.retryable = retryable and not content_rejected
 
 
 def explain_error(code: int, body: str) -> str:
@@ -28,7 +39,7 @@ def explain_error(code: int, body: str) -> str:
         msg = err.get("message") if isinstance(err, dict) else str(err)
     except Exception:
         msg = body[:200]
-    msg = msg or body[:200]
+    msg = str(msg or body[:200])
 
     if "steps must be in" in msg:
         return f"步数超出该模型允许范围（{msg}）。检查配置里的「步数区间」是否与模型匹配"
@@ -37,6 +48,29 @@ def explain_error(code: int, body: str) -> str:
     if "size" in msg and ("must" in msg or "invalid" in msg or "range" in msg):
         return f"尺寸不合法（{msg}），试试 1024x1024 或 832x1216"
     return f"接口返回 {code}：{msg}"
+
+
+async def _http_error(response: aiohttp.ClientResponse) -> GenerateError:
+    status = response.status
+    body = await response.text()
+    return GenerateError(
+        explain_error(status, body),
+        retryable=status >= 500 or status in (408, 429),
+        http_status=status,
+        content_rejected=_CONTENT_REJECTION in body.casefold(),
+    )
+
+
+def describe_draw_failure(error: Exception) -> str:
+    """生成可发送给用户和 LLM 的错误摘要。"""
+    if isinstance(error, TimeoutError):
+        return "这次出图超时了，未能及时拿到图片。"
+    if isinstance(error, GenerateError):
+        if error.content_rejected:
+            return "这次出图请求未通过魔搭的内容审核。可以换一个符合平台规则的画面描述。"
+        if error.http_status is not None:
+            return f"这次出图失败，魔搭接口返回了 HTTP {error.http_status}。"
+    return "这次出图失败了，未能生成图片。"
 
 
 async def submit_and_wait(
@@ -63,12 +97,7 @@ async def submit_and_wait(
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
     ) as resp:
         if resp.status >= 400:
-            body = await resp.text()
-            # 4xx 是参数/鉴权问题，重试也白搭；5xx、408、429 值得再试一次
-            raise GenerateError(
-                explain_error(resp.status, body),
-                retryable=resp.status >= 500 or resp.status in (408, 429),
-            )
+            raise await _http_error(resp)
         task = await resp.json()
         task_id = task.get("task_id")
         if not task_id:
@@ -91,7 +120,14 @@ async def submit_and_wait(
             f"{api_url}v1/tasks/{task_id}",
             headers={**headers, "X-ModelScope-Task-Type": "image_generation"},
         ) as r:
-            data = await r.json()
+            if r.status >= 400:
+                error = await _http_error(r)
+                if not error.retryable:
+                    raise error
+                # 临时错误继续查询同一个任务。
+                data = {}
+            else:
+                data = await r.json()
 
         status = data.get("task_status")
         if status == "SUCCEED":
@@ -101,8 +137,11 @@ async def submit_and_wait(
             return images[0]
         if status == "FAILED":
             err = data.get("errors") or data.get("message") or "未知原因"
-            # 服务端任务失败多半是临时故障，换种子重试有机会
-            raise GenerateError(f"生成失败：{err}", retryable=True)
+            raise GenerateError(
+                f"生成失败：{err}",
+                retryable=True,
+                content_rejected=_CONTENT_REJECTION in str(err).casefold(),
+            )
 
         await asyncio.sleep(min(delay, max(remain, 0)) or delay)
         delay = min(delay * 2, max_delay)

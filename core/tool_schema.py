@@ -48,12 +48,10 @@ def build_tool_description(
         "The `prompt` (scene description) is required; include subject, "
         "scene, style, and lighting.",
         "",
-        "Image generation runs in the background: this call returns "
-        '"submitted" immediately instead of the final result — that is NOT '
-        "a failure. The image is sent to the user automatically once ready; "
-        "do not wait for it and do not call this tool again for the same "
-        "request. You can tell the user it is being generated and end your "
-        "turn now.",
+        "This tool queues image generation in the background and returns immediately. "
+        "The user will receive the image or a failure notification separately. "
+        "You can acknowledge that the request is queued and end the turn. "
+        "Wait for a new user request before calling this tool again for the same image.",
         "",
         "Pick the aspect ratio based on the content, not a fixed default — "
         "a wrong composition ruins an otherwise good image:",

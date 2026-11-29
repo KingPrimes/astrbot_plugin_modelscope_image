@@ -6,11 +6,14 @@ import asyncio
 import json
 import random
 import time
+from collections import deque
 from typing import Any
+from uuid import uuid4
 
 import aiohttp
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import Image, Plain
+from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
@@ -40,7 +43,7 @@ from .core.lora_store import (
     select_loras,
     usable_loras,
 )
-from .core.ms_client import GenerateError, submit_and_wait
+from .core.ms_client import GenerateError, describe_draw_failure, submit_and_wait
 from .core.param_utils import (
     clamp_or_default,
     format_params,
@@ -49,6 +52,10 @@ from .core.param_utils import (
     parse_model_preset,
     parse_range,
 )
+
+_DRAW_CONVERSATION_ID = "modelscope_draw_conversation_id"
+_DRAW_FAILURE_CONTEXT_SECONDS = 10 * 60
+_DRAW_FAILURE_REPLY_TIMEOUT = 10
 
 
 class ModelScopeImagePlugin(Star):
@@ -59,7 +66,8 @@ class ModelScopeImagePlugin(Star):
         self._load_config(config)
 
         # 后台出图任务的强引用集合，防止 asyncio.Task 在 pending 状态被 GC 回收
-        self._bg_tasks: set[asyncio.Task] = set()
+        self._bg_tasks: set[asyncio.Task[None]] = set()
+        self._draw_failures: deque[tuple[tuple[str, str, str], str, str, float]] = deque(maxlen=64)
 
         # 把推荐参数注入到已注册的 draw 工具描述（失败不影响出图）
         self._patch_tool_schema()
@@ -312,7 +320,7 @@ class ModelScopeImagePlugin(Star):
         raise GenerateError("出图失败：重试次数用尽")
 
     # ============================================================ 后台出图与投递
-    def _track_background_task(self, event: AstrMessageEvent, task: asyncio.Task) -> None:
+    def _track_background_task(self, event: AstrMessageEvent, task: asyncio.Task[None]) -> None:
         """登记后台出图任务：先保证不被 GC 提前回收，再尽量接入框架的会话生命周期
         管理（/stop、/reset、平台卸载时会一并取消在后台跑的出图任务）。接入失败
         （内部接口变动）不影响出图本身，只是少了"被动取消"这一层。
@@ -328,6 +336,65 @@ class ModelScopeImagePlugin(Star):
                 "接入 active_event_registry 失败（不影响出图）：%s", e
             )
 
+    @filter.on_llm_request()
+    async def _include_draw_failures(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
+        if not req.conversation:
+            return
+        conversation_id = req.conversation.cid
+        event.set_extra(_DRAW_CONVERSATION_ID, conversation_id)
+        scope = (event.unified_msg_origin, conversation_id, event.get_sender_id())
+        if not self._draw_failures:
+            return
+        if req.conversation.history in (None, "", "[]"):
+            # /reset 会清空历史，但复用原对话 ID。
+            self._draw_failures = deque(
+                (failure for failure in self._draw_failures if failure[0][:2] != scope[:2]),
+                maxlen=self._draw_failures.maxlen,
+            )
+            return
+        now = time.monotonic()
+        failures = [
+            {"task_id": task_id, "status": "failed", "reason": reason}
+            for owner, task_id, reason, expires_at in reversed(self._draw_failures)
+            if owner == scope and expires_at > now
+        ][:5]
+        if failures:
+            details = json.dumps(failures, ensure_ascii=False)
+            req.system_prompt = (
+                f"{req.system_prompt or ''}\n"
+                "Recent draw task failures for this conversation. These tasks have ended. "
+                "Use this status if relevant and wait for a new user request before retrying.\n"
+                f"{details}"
+            )
+
+    async def _notify_draw_failure(self, event: AstrMessageEvent, reason: str) -> None:
+        message = reason
+        try:
+            async with asyncio.timeout(_DRAW_FAILURE_REPLY_TIMEOUT):
+                provider_id = event.get_extra("selected_provider")
+                if not isinstance(provider_id, str) or not provider_id:
+                    provider_id = await self.context.get_current_chat_provider_id(
+                        event.unified_msg_origin
+                    )
+                reply = await self.context.llm_generate(
+                    chat_provider_id=provider_id,
+                    prompt=reason,
+                    system_prompt=(
+                        "The background image generation requested by the user failed. "
+                        "Write a brief notification in Simplified Chinese using the supplied reason. "
+                        "Say that the task has ended and no image was produced. "
+                        "Do not expose technical details or claim that the task will retry."
+                    ),
+                )
+                message = (reply.completion_text or "").strip() or reason
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("生成出图失败通知的文案失败：%s", exc)
+
+        try:
+            await event.send(MessageChain().message(message))
+        except Exception as exc:  # noqa: BLE001
+            logger.error("出图失败的通知发送失败：%s", exc)
+
     async def _generate_and_deliver(
         self,
         event: AstrMessageEvent,
@@ -338,15 +405,11 @@ class ModelScopeImagePlugin(Star):
         seed: int,
         negative_prompt: str,
         lora_names: str,
+        *,
+        task_id: str,
+        conversation_id: str | None,
     ) -> None:
-        """后台执行出图并把结果直接发给用户。
-
-        draw() 不会 await 这个方法，而是把它扔进 asyncio.create_task——这样 draw()
-        能立刻返回，不会占着 AstrBot 的会话锁（session_lock_manager，按
-        unified_msg_origin 把整个 agent loop 锁住），用户才能在出图期间继续正常跟
-        LLM 对话。出图结果（含失败信息）这里直接 event.send() 推给用户，不会再经过
-        LLM 那一轮工具返回值——那一轮早就结束了。
-        """
+        """在会话锁外执行出图和结果通知。"""
         try:
             url, used = await self._generate(
                 prompt,
@@ -361,12 +424,14 @@ class ModelScopeImagePlugin(Star):
             # 会话被 /stop 或 /reset 时框架会取消这个任务，正常现象，不是出图失败
             logger.info("后台出图任务被取消（会话已 /stop 或 /reset）")
             raise
-        except Exception as e:  # noqa: BLE001 - 后台任务没有 LLM 轮次可回，只能直接告知用户
+        except Exception as e:  # noqa: BLE001
             logger.error("后台出图失败：%s", e)
-            try:
-                await event.send(MessageChain().message(f"画图失败：{e}"))
-            except Exception as send_err:  # noqa: BLE001
-                logger.error("出图失败的通知发送失败：%s", send_err)
+            reason = describe_draw_failure(e)
+            if conversation_id:
+                scope = (event.unified_msg_origin, conversation_id, event.get_sender_id())
+                expires_at = time.monotonic() + _DRAW_FAILURE_CONTEXT_SECONDS
+                self._draw_failures.append((scope, task_id, reason, expires_at))
+            await self._notify_draw_failure(event, reason)
             return
 
         chain = []
@@ -398,10 +463,8 @@ class ModelScopeImagePlugin(Star):
     ):
         '''Generate an image from a scene description and send it to the user.
         prompt is required; omit the other parameters to use the current
-        model's recommended values. Generation runs in the background: this
-        call returns "submitted" immediately instead of the final result —
-        that is not a failure; do not wait or call it again for the same
-        request.
+        model's recommended values. This tool queues a background task and returns
+        immediately. The image or a failure notification will arrive separately.
 
         Args:
             prompt(string): Scene description, preferably in English — cover subject, scene, style, lighting, and quality. Required
@@ -487,10 +550,7 @@ class ModelScopeImagePlugin(Star):
                 )
             loras_matched = accepted
 
-        # 真正耗时的提交 + 轮询丢进后台任务，draw() 本身立刻返回。
-        # 这样不会占着 AstrBot 按会话锁住的整个 agent loop
-        # （session_lock_manager，按 unified_msg_origin 加锁），
-        # 用户才能在出图的这段时间里继续正常跟 LLM 对话。
+        task_id = uuid4().hex
         task = asyncio.create_task(
             self._generate_and_deliver(
                 event,
@@ -501,6 +561,8 @@ class ModelScopeImagePlugin(Star):
                 seed=seed,
                 negative_prompt=negative_prompt,
                 lora_names=lora_names,
+                task_id=task_id,
+                conversation_id=event.get_extra(_DRAW_CONVERSATION_ID),
             )
         )
         self._track_background_task(event, task)
@@ -509,15 +571,12 @@ class ModelScopeImagePlugin(Star):
             {
                 "ok": True,
                 "status": "queued",
+                "task_id": task_id,
                 "loras": loras_matched,
-                # 已提交到后台、别等待别重复调用；可以先回用户"正在生成"
                 "instruction": (
-                    "The draw task has been queued and is running in the "
-                    "background; it may take up to a few minutes. You can "
-                    "tell the user it is being generated now and end this "
-                    "turn — do not wait, and do not call draw again for the "
-                    "same request. The image will be sent automatically "
-                    "once it's ready."
+                    "You can tell the user the draw request has been queued. End this turn "
+                    "without waiting or repeating the call. The image or a failure "
+                    "notification will arrive separately."
                 ),
             },
             ensure_ascii=False,
