@@ -1,7 +1,7 @@
 name: astrbot_plugin_modelscope_image
 display_name: 魔搭社区文生图
 desc: 接入魔搭社区文生图模型，AI 可自主调节尺寸/步数/引导系数/种子/负向提示词。自带工作台页面，可改配置、试画。
-version: v1.0.1
+version: v1.0.2
 author: KingPrimes
 repo: https://github.com/KingPrimes/astrbot_plugin_modelscope_image
 astrbot_version: ">=4.29.4"
