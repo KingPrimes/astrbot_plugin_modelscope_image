@@ -14,7 +14,7 @@ description 来构造 _PermissionGuardedTool，parameters 更是同一个 dict �
 
 from __future__ import annotations
 
-from . import logger
+from astrbot.api import logger
 
 
 def find_draw_tool(manager):

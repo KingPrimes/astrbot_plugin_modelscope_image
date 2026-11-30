@@ -6,7 +6,8 @@ import contextlib
 import json
 from pathlib import Path
 
-from . import logger
+from astrbot.api import logger
+
 from .constants import LORA_MAX_PER_CALL, LORA_MIN_WEIGHT, LORA_WEIGHT_SUM, PLUGIN_NAME
 
 

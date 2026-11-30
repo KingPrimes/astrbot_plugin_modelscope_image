@@ -5,6 +5,13 @@ version: v1.0.0
 author: KingPrimes
 repo: https://github.com/KingPrimes/astrbot_plugin_modelscope_image
 astrbot_version: ">=4.29.4"
+category: 工具
+tags:
+  - 文生图
+  - AI 绘图
+  - 魔搭社区
+  - ModelScope
+  - LoRA
 support_platforms:
   - aiocqhttp
   - qq_official

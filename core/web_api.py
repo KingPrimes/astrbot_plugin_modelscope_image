@@ -19,9 +19,9 @@ from contextvars import Context
 from dataclasses import dataclass, field
 
 import aiohttp
+from astrbot.api import logger
 from astrbot.api.web import request
 
-from . import logger
 from .constants import (
     LORA_MAX_ENTRIES,
     LORA_MAX_PER_CALL,
