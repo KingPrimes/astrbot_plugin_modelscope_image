@@ -373,7 +373,7 @@ class ImageWebApi:
         # 关键：本插件把配置解析成实例属性，必须重新解析才能生效
         try:
             p._load_config(p.config)
-            p._patch_tool_schema()
+            p._refresh_tool_schema()
         except Exception as exc:
             logger.error("重新加载配置失败：%s", exc)
             return _err(f"配置已写入，但重新加载失败：{exc}")
@@ -600,9 +600,9 @@ class ImageWebApi:
 
         p._save_lora_store({"version": 1, "entries": cleaned})
 
-        # 白名单变了 → draw 工具描述要重新注入
+        # 白名单变了 → 刷新插件持有的工具描述与参数
         try:
-            p._patch_tool_schema()
+            p._refresh_tool_schema()
         except Exception as exc:  # noqa: BLE001
             logger.warning("保存 LoRA 后刷新工具描述失败：%s", exc)
 

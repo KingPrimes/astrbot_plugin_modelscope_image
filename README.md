@@ -5,7 +5,7 @@
 - **专业生图工作台**支持正向提示词、负向提示词、尺寸、采样步数、CFG、种子和 LoRA。尺寸预设会按配置允许的范围筛选，生成结果可直接下载。
 - **模型目录**支持按名称或 ID 搜索魔搭模型、浏览封面和按版本筛选。工作台出图使用配置中已保存的绘图模型。
 - **LoRA 白名单**根据当前绘图模型的基础版本筛选候选项。目录只提供系列信息时按系列筛选。
-- **后台出图**让 AI 调用 `draw` 后可以继续对话。工作台切到其他页面时，任务也会继续执行。
+- **后台出图**让 AI 调用 `llm_modelscope_generate_image` 后可以继续对话。工作台切到其他页面时，任务也会继续执行。
 
 ## 安装与配置
 
@@ -22,7 +22,7 @@ API 地址默认是 `https://api-inference.modelscope.cn/`。首次安装可以�
 
 ### 让 AI 出图
 
-在对话中描述想画的内容，例如「画一只坐在窗边的橘猫，用竖版构图和柔和的晨光」。AI 可以调用 `draw` 并按需调整参数。工具接收任务后，图片或失败说明会在后台任务结束时发到原对话。
+在对话中描述想画的内容，例如「画一只坐在窗边的橘猫，用竖版构图和柔和的晨光」。AI 可以调用 `llm_modelscope_generate_image` 并按需调整参数。工具由 AstrBot 原生后台机制执行，任务完成后的图片发送或失败通知由框架唤醒 AI 处理；`/stop`、`/reset` 的取消行为由框架管理。
 
 ### 用命令出图
 
@@ -85,6 +85,8 @@ API 地址默认是 `https://api-inference.modelscope.cn/`。首次安装可以�
 ## 可视化视图与公开接口
 
 页面资源位于 `views/image/`，由 `metadata.yaml` 声明为独立插件页面（`plugin_page`）。AstrBot 自动注入 `window.AstrBotPluginView`，页面等待 `bridge.ready()` 后再通过 Bridge 调用公开 Web API，无需自行加载 SDK。
+
+LLM 工具统一命名为 `llm_modelscope_generate_image`，使用公开的 `FunctionTool` 与 `context.add_llm_tools()` 注册。保存配置或 LoRA 白名单后会重建插件持有的工具描述和参数；不访问 AstrBot 内部注册表或任务管理器。LoRA 数据目录保持为 `data/plugin_data/astrbot_plugin_modelscope_image/loras.json`。
 
 ## 许可证
 

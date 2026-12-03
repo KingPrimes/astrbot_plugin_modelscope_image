@@ -6,17 +6,17 @@ import asyncio
 import json
 import random
 import time
-from collections import deque
 from typing import TYPE_CHECKING, Any
-from uuid import uuid4
 
 import aiohttp
-from astrbot.api import logger
-from astrbot.api.event import AstrMessageEvent, MessageChain, filter
+from astrbot.api import FunctionTool, logger
+from astrbot.api.agents import AstrAgentContext, ContextWrapper
+from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Image, Plain
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star
-from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+from astrbot.api.util import get_astrbot_data_path
+from pydantic.dataclasses import dataclass
 
 from .core import tool_schema
 from .core.cmd_parser import COMMAND_NAME, parse_command
@@ -59,15 +59,22 @@ from .core.param_utils import (
 if TYPE_CHECKING:
     from .core.web_api import ImageWebApi
 
-_DRAW_CONVERSATION_ID = "modelscope_draw_conversation_id"
-_DRAW_FAILURE_CONTEXT_SECONDS = 10 * 60
-_DRAW_FAILURE_REPLY_TIMEOUT = 10
 _MISSING_API_KEY = "尚未配置魔搭 API 密钥，请在插件配置中填写并保存。"
 _LEGACY_PRESET_NOTES = (
     "WAI-illustrious 系列是 SDXL 动漫底模。guidance 建议 4-7，低于 4 容易跑偏、高于 8 画面发硬；"
     "steps 20-35 足够，超过 40 收益很小。竖版人像 832x1216、横版 1216x832、半身特写 1024x1024。"
     "提示词建议英文，质量词用 masterpiece, best quality。采样方法该接口不支持调整。"
 )
+
+
+@dataclass
+class ModelScopeGenerateImageTool(FunctionTool[AstrAgentContext]):
+    """声明工具所属插件，由框架管理后台执行及完成反馈。"""
+
+    plugin: Any = None
+
+    async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> str:
+        return await self.plugin.llm_modelscope_generate_image(context.context.event, **kwargs)
 
 
 class ModelScopeImagePlugin(Star):
@@ -78,12 +85,15 @@ class ModelScopeImagePlugin(Star):
         self._update_legacy_defaults(config)
         self._load_config(config)
 
-        # 后台出图任务的强引用集合，防止 asyncio.Task 在 pending 状态被 GC 回收
-        self._bg_tasks: set[asyncio.Task[None]] = set()
-        self._draw_failures: deque[tuple[tuple[str, str, str], str, str, float]] = deque(maxlen=64)
-
-        # 把推荐参数注入到已注册的 draw 工具描述（失败不影响出图）
-        self._patch_tool_schema()
+        self._image_tool = ModelScopeGenerateImageTool(
+            name=tool_schema.IMAGE_TOOL_NAME,
+            description="Generate an image with ModelScope.",
+            parameters={"type": "object", "properties": {}},
+            plugin=self,
+            is_background_task=True,
+        )
+        self._refresh_tool_schema()
+        context.add_llm_tools(self._image_tool)
 
         # 插件页面（配置 + 试画）的 API。注册失败不能拖累出图
         self._web_api: ImageWebApi | None = None
@@ -139,7 +149,7 @@ class ModelScopeImagePlugin(Star):
         ).rstrip("/") + "/"
         self.show_params = bool(config.get("show_params", True))
 
-        # 单次出图的时间预算（秒）。draw 工具在后台任务里跑出图，不占用
+        # 单次出图的时间预算（秒）。工具由框架在后台执行，不占用
         # agent_runner.config.misc.tool_call_timeout 的计时窗口，所以这里不必再
         # 小于那个值；到点就主动退出、给友好提示，而不是让请求无限挂着。
         self.timeout_seconds = int(
@@ -201,8 +211,25 @@ class ModelScopeImagePlugin(Star):
         )
 
     # ================================================================ 工具描述
-    def _patch_tool_schema(self) -> None:
-        tool_schema.patch_draw_tool(self, self._usable_loras())
+    def _refresh_tool_schema(self) -> None:
+        self._image_tool.description, self._image_tool.parameters = (
+            tool_schema.build_image_tool_schema(self, self._usable_loras())
+        )
+
+    @filter.on_llm_request()
+    async def prepare_image_tool(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
+        """同步本次请求中的公开工具字段，保留宿主的权限检查对象。
+
+        部分宿主版本在组装请求时未传递后台标记，因此在公开请求钩子中补齐。
+        只处理已被宿主选入请求的工具，不重新添加被禁用或被人格排除的工具。
+        """
+        if req.func_tool is None:
+            return
+        tool = req.func_tool.get_tool(tool_schema.IMAGE_TOOL_NAME)
+        if tool is not None:
+            tool.is_background_task = True
+            tool.description = self._image_tool.description
+            tool.parameters = self._image_tool.parameters
 
     # ================================================================== 归一化
     def _parse_aspect(self, raw: Any) -> str:
@@ -368,138 +395,8 @@ class ModelScopeImagePlugin(Star):
 
         raise GenerateError("出图失败：重试次数用尽")
 
-    # ============================================================ 后台出图与投递
-    def _track_background_task(self, event: AstrMessageEvent, task: asyncio.Task[None]) -> None:
-        """登记后台出图任务：先保证不被 GC 提前回收，再尽量接入框架的会话生命周期
-        管理（/stop、/reset、平台卸载时会一并取消在后台跑的出图任务）。接入失败
-        （内部接口变动）不影响出图本身，只是少了"被动取消"这一层。
-        """
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
-        try:
-            from astrbot.core.utils.active_event_registry import active_event_registry
-
-            active_event_registry.register_background_task(event, task)
-        except Exception as e:  # noqa: BLE001 - 依赖内部结构，失败不影响出图
-            logger.debug(
-                "接入 active_event_registry 失败（不影响出图）：%s", e
-            )
-
-    @filter.on_llm_request()
-    async def _include_draw_failures(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
-        if not req.conversation:
-            return
-        conversation_id = req.conversation.cid
-        event.set_extra(_DRAW_CONVERSATION_ID, conversation_id)
-        scope = (event.unified_msg_origin, conversation_id, event.get_sender_id())
-        if not self._draw_failures:
-            return
-        if req.conversation.history in (None, "", "[]"):
-            # /reset 会清空历史，但复用原对话 ID。
-            self._draw_failures = deque(
-                (failure for failure in self._draw_failures if failure[0][:2] != scope[:2]),
-                maxlen=self._draw_failures.maxlen,
-            )
-            return
-        now = time.monotonic()
-        failures = [
-            {"task_id": task_id, "status": "failed", "reason": reason}
-            for owner, task_id, reason, expires_at in reversed(self._draw_failures)
-            if owner == scope and expires_at > now
-        ][:5]
-        if failures:
-            details = json.dumps(failures, ensure_ascii=False)
-            req.system_prompt = (
-                f"{req.system_prompt or ''}\n"
-                "Recent draw task failures for this conversation. These tasks have ended. "
-                "Use this status if relevant and wait for a new user request before retrying.\n"
-                f"{details}"
-            )
-
-    async def _notify_draw_failure(self, event: AstrMessageEvent, reason: str) -> None:
-        message = reason
-        try:
-            async with asyncio.timeout(_DRAW_FAILURE_REPLY_TIMEOUT):
-                provider_id = event.get_extra("selected_provider")
-                if not isinstance(provider_id, str) or not provider_id:
-                    provider_id = await self.context.get_current_chat_provider_id(
-                        event.unified_msg_origin
-                    )
-                reply = await self.context.llm_generate(
-                    chat_provider_id=provider_id,
-                    prompt=reason,
-                    system_prompt=(
-                        "The background image generation requested by the user failed. "
-                        "Write a brief notification in Simplified Chinese using the supplied reason. "
-                        "Say that the task has ended and no image was produced. "
-                        "Do not expose technical details or claim that the task will retry."
-                    ),
-                )
-                message = (reply.completion_text or "").strip() or reason
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("生成出图失败通知的文案失败：%s", exc)
-
-        try:
-            await event.send(MessageChain().message(message))
-        except Exception as exc:  # noqa: BLE001
-            logger.error("出图失败的通知发送失败：%s", exc)
-
-    async def _generate_and_deliver(
-        self,
-        event: AstrMessageEvent,
-        prompt: str,
-        size: str,
-        steps: int,
-        guidance: float,
-        seed: int,
-        negative_prompt: str,
-        lora_names: str,
-        *,
-        task_id: str,
-        conversation_id: str | None,
-    ) -> None:
-        """在会话锁外执行出图和结果通知。"""
-        try:
-            url, used = await self._generate(
-                prompt,
-                size=size,
-                steps=steps,
-                guidance=guidance,
-                seed=seed,
-                negative_prompt=negative_prompt,
-                lora_names=lora_names,
-            )
-        except asyncio.CancelledError:
-            # 会话被 /stop 或 /reset 时框架会取消这个任务，正常现象，不是出图失败
-            logger.info("后台出图任务被取消（会话已 /stop 或 /reset）")
-            raise
-        except Exception as e:  # noqa: BLE001
-            logger.error("后台出图失败：%s", e)
-            reason = describe_draw_failure(e)
-            if conversation_id:
-                scope = (event.unified_msg_origin, conversation_id, event.get_sender_id())
-                expires_at = time.monotonic() + _DRAW_FAILURE_CONTEXT_SECONDS
-                self._draw_failures.append((scope, task_id, reason, expires_at))
-            await self._notify_draw_failure(event, reason)
-            return
-
-        chain = []
-        if self.show_params:
-            chain.append(Plain(format_params(used)))
-        chain.append(Image.fromURL(url))
-        try:
-            msg = MessageChain()
-            msg.chain.extend(chain)
-            await event.send(msg)
-        except Exception as e:  # noqa: BLE001
-            logger.error("图片发送失败：%s", e)
-
     # ================================================================ LLM 工具
-    # 注意：这里的 docstring 只是注册时的初值（真正发给 LLM 的描述/参数说明会在
-    # __init__ 里被 _patch_tool_schema() 用模型推荐参数覆盖，见 core/tool_schema.py）。
-    # docstring 本身也写成英文：万一覆盖失败，LLM 兜底看到的还是英文而不是中文。
-    @filter.llm_tool(name="draw")
-    async def draw(
+    async def llm_modelscope_generate_image(
         self,
         event: AstrMessageEvent,
         prompt: str = "",
@@ -509,32 +406,19 @@ class ModelScopeImagePlugin(Star):
         seed: int = -1,
         negative_prompt: str = "",
         lora_names: str = "",
-    ):
-        '''Generate an image from a scene description and send it to the user.
-        prompt is required; omit the other parameters to use the current
-        model's recommended values. This tool queues a background task and returns
-        immediately. The image or a failure notification will arrive separately.
-
-        Args:
-            prompt(string): Scene description, preferably in English — cover subject, scene, style, lighting, and quality. Required
-            aspect(string): Aspect ratio, chosen by content: portrait (solo character portrait/full body/half body), landscape (scenery/multiple subjects side by side/horizontal scene), square (avatar/icon/close-up). Or write a ratio directly, e.g. 9:16, 16:9, 3:4, 4:3, 1:1. Leave empty to use the recommended ratio
-            steps(int): Sampling steps. Pass 0 to use the recommended value
-            guidance(float): Prompt guidance scale (CFG). Pass 0 to use the recommended value
-            seed(int): Random seed. Pass -1 for a new random seed each time
-            negative_prompt(string): Negative prompt. Leave empty to use the default
-            lora_names(string): Available LoRA style names, comma-separated, up to 3. Leave empty to use no LoRA. See the tool description for the current list — names outside it are invalid
-        '''
+    ) -> str:
+        """执行框架托管的后台出图，将结果交回框架通知用户。"""
         prompt = str(prompt or "").strip()
         if not prompt:
             return json.dumps(
                 {
                     "ok": False,
                     "reason": "empty_prompt",
-                    # 没给画面描述，这次没画；让 LLM 把想画的内容说清楚再调用 draw
+                    # 没给画面描述，这次没画；让 LLM 把想画的内容说清楚再调用 llm_modelscope_generate_image
                     "instruction": (
                         "No scene description was given, so nothing was "
                         "drawn. Describe what to draw (subject, scene, "
-                        "style) clearly, then call draw again."
+                        "style) clearly, then call llm_modelscope_generate_image again."
                     ),
                 },
                 ensure_ascii=False,
@@ -561,9 +445,7 @@ class ModelScopeImagePlugin(Star):
         # 在白名单里的名字再试，陷入死循环。只要有任何一类问题，就直接拒绝
         # 这次调用、不提交生成任务，按真实原因回告 LLM 自行纠正后再调用。
         requested_loras = [
-            s.strip()
-            for s in str(lora_names or "").replace("，", ",").split(",")
-            if s.strip()
+            s.strip() for s in str(lora_names or "").replace("，", ",").split(",") if s.strip()
         ]
         loras_matched: list[str] = []
         if requested_loras:
@@ -588,12 +470,12 @@ class ModelScopeImagePlugin(Star):
                     )
                 parts.append("Draw was NOT executed.")
                 parts.append(
-                    f"Call draw again with at most {LORA_MAX_PER_CALL} "
+                    f"Call llm_modelscope_generate_image again with at most {LORA_MAX_PER_CALL} "
                     "lora_names, using only names from available_loras "
                     "above."
                     if usable
                     else "No LoRA is currently available for this model — "
-                    "call draw again without lora_names."
+                    "call llm_modelscope_generate_image again without lora_names."
                 )
                 return json.dumps(
                     {
@@ -603,8 +485,7 @@ class ModelScopeImagePlugin(Star):
                         "overflow_loras": overflow,
                         "accepted_loras": accepted,
                         "available_loras": [
-                            {"alias": e.get("alias", ""), "note": e.get("note", "")}
-                            for e in usable
+                            {"alias": e.get("alias", ""), "note": e.get("note", "")} for e in usable
                         ],
                         "instruction": " ".join(parts),
                     },
@@ -612,10 +493,8 @@ class ModelScopeImagePlugin(Star):
                 )
             loras_matched = accepted
 
-        task_id = uuid4().hex
-        task = asyncio.create_task(
-            self._generate_and_deliver(
-                event,
+        try:
+            url, used = await self._generate(
                 prompt,
                 size=self._parse_aspect(aspect),
                 steps=steps,
@@ -623,26 +502,36 @@ class ModelScopeImagePlugin(Star):
                 seed=seed,
                 negative_prompt=negative_prompt,
                 lora_names=lora_names,
-                task_id=task_id,
-                conversation_id=event.get_extra(_DRAW_CONVERSATION_ID),
             )
-        )
-        self._track_background_task(event, task)
+        except asyncio.CancelledError:
+            logger.info("后台出图任务已由 AstrBot 取消")
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.error("后台出图失败：%s", exc)
+            return json.dumps(
+                {
+                    "ok": False,
+                    "status": "failed",
+                    "message": describe_draw_failure(exc),
+                    "instruction": (
+                        "Notify the user that image generation ended without an image. "
+                        "Wait for a new user request before retrying."
+                    ),
+                },
+                ensure_ascii=False,
+            )
 
-        return json.dumps(
-            {
-                "ok": True,
-                "status": "queued",
-                "task_id": task_id,
-                "loras": loras_matched,
-                "instruction": (
-                    "You can tell the user the draw request has been queued. End this turn "
-                    "without waiting or repeating the call. The image or a failure "
-                    "notification will arrive separately."
-                ),
-            },
-            ensure_ascii=False,
-        )
+        result = {
+            "ok": True,
+            "status": "succeeded",
+            "image_url": url,
+            "loras": loras_matched,
+            "instruction": "Send this image to the user using image_url. Generation is complete.",
+        }
+        if self.show_params:
+            result["parameters"] = used
+            result["summary"] = format_params(used)
+        return json.dumps(result, ensure_ascii=False)
 
     # ================================================================ 命令模式
     @filter.command(COMMAND_NAME)
