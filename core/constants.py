@@ -43,7 +43,7 @@ GENERATE_MAX_ATTEMPTS = 2
 RETRY_MIN_REMAINING = 20.0  # 剩余预算低于这个秒数就放弃重试，避免撞上 tool_call_timeout
 RETRY_DELAY = 1.5  # 重试前歇一下，给服务端缓口气
 
-# 浏览器端展示用（web_api.py 试画接口），超过这个就当异常（正常出图 1~3MB）
+# 页面展示及 LLM 画面回传共用的图片大小上限（正常出图 1~3MB）
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
 # 比例 → 具体尺寸。

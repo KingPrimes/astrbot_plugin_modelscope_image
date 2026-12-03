@@ -16,7 +16,8 @@ def build_tool_description(
         "scene, style, and lighting.",
         "",
         "AstrBot runs this tool in the background and returns a task identifier immediately. "
-        "When generation ends, the framework provides the image URL or failure result. "
+        "When generation ends, the framework provides the image URL and visual content "
+        "for review if available, or a failure result. "
         "Send the resulting image to the user; do not claim success before it finishes. "
         "Wait for a new user request before generating the same image again.",
         "",

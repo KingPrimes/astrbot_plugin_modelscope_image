@@ -31,6 +31,7 @@ from .constants import (
     PLUGIN_NAME,
     PROMPT_MAX_LEN,
 )
+from .image_result import sniff_image_mime as _sniff_mime
 from .model_catalog import (
     CATALOG_PAGE_SIZE,
     CATALOG_URL,
@@ -101,16 +102,6 @@ def _mask_key(key: str) -> str:
     if len(key) <= 12:
         return "****"
     return f"{key[:6]}****{key[-4:]}"
-
-
-def _sniff_mime(raw: bytes, fallback: str = "image/png") -> str:
-    if raw[:3] == b"\xff\xd8\xff":
-        return "image/jpeg"
-    if raw[:8] == b"\x89PNG\r\n\x1a\n":
-        return "image/png"
-    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
-        return "image/webp"
-    return fallback or "image/png"
 
 
 class ImageWebApi:

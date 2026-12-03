@@ -9,13 +9,14 @@ import time
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
-from astrbot.api import FunctionTool, logger
+from astrbot.api import FunctionTool, ToolExecResult, logger
 from astrbot.api.agents import AstrAgentContext, ContextWrapper
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Image, Plain
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star
 from astrbot.api.util import get_astrbot_data_path
+from mcp.types import CallToolResult, TextContent
 from pydantic.dataclasses import dataclass
 
 from .core import tool_schema
@@ -38,6 +39,7 @@ from .core.constants import (
     STEP_MAX,
     STEP_MIN,
 )
+from .core.image_result import download_image_content
 from .core.lora_store import (
     classify_lora_request,
     load_lora_store,
@@ -73,7 +75,7 @@ class ModelScopeGenerateImageTool(FunctionTool[AstrAgentContext]):
 
     plugin: Any = None
 
-    async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> str:
+    async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> ToolExecResult:
         return await self.plugin.llm_modelscope_generate_image(context.context.event, **kwargs)
 
 
@@ -406,7 +408,7 @@ class ModelScopeImagePlugin(Star):
         seed: int = -1,
         negative_prompt: str = "",
         lora_names: str = "",
-    ) -> str:
+    ) -> ToolExecResult:
         """执行框架托管的后台出图，将结果交回框架通知用户。"""
         prompt = str(prompt or "").strip()
         if not prompt:
@@ -531,7 +533,20 @@ class ModelScopeImagePlugin(Star):
         if self.show_params:
             result["parameters"] = used
             result["summary"] = format_params(used)
-        return json.dumps(result, ensure_ascii=False)
+        try:
+            image = await download_image_content(url)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("出图成功，但无法附加画面供 LLM 查看：%s", exc)
+            result["image_attached"] = False
+            result["warning"] = (
+                "The image was generated, but its visual content could not be attached. "
+                "Use image_url to send it; do not claim to have inspected the image."
+            )
+            return json.dumps(result, ensure_ascii=False)
+        result["image_attached"] = True
+        return CallToolResult(
+            content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=False)), image]
+        )
 
     # ================================================================ 命令模式
     @filter.command(COMMAND_NAME)
