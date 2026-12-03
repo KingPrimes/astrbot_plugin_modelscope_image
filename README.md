@@ -9,10 +9,10 @@
 
 ## 安装与配置
 
-需要 **AstrBot 4.29.4 或更高版本**，以及可用于魔搭 API 推理的访问令牌。 [魔搭 API 推理文档](https://www.modelscope.cn/docs/model-service/API-Inference/intro)
+需要 **AstrBot 4.30.0 或更高版本**，以及可用于魔搭 API 推理的访问令牌。 [魔搭 API 推理文档](https://www.modelscope.cn/docs/model-service/API-Inference/intro)
 
 1. 将本项目放到 AstrBot 根目录下的 `data/plugins/astrbot_plugin_modelscope_image`，确认该目录下可直接找到 `main.py` 和 `metadata.yaml`。
-2. 重载插件或重启 AstrBot，然后在仪表盘打开此插件的工作台视图。
+2. 重载插件或重启 AstrBot，然后在 WebUI 的插件列表点击插件卡片，进入详情页并打开「文生图工作台」视图。
 3. 在魔搭账号设置中获取访问令牌。进入工作台的「配置」，将令牌填入「API Key」。
 4. 填写「绘图模型 ID」（`作者/模型名`），或点击「选择模型」从目录中挑选。点击「完成」回填 ID，再点击「保存配置」使它生效。
 
@@ -81,6 +81,10 @@ API 地址默认是 `https://api-inference.modelscope.cn/`。首次安装可以�
 ```
 
 「模型推荐参数」也接受纯文本，作为 AI 调参时的说明。
+
+## 可视化视图与公开接口
+
+页面资源位于 `views/image/`，由 `metadata.yaml` 声明为独立插件页面（`plugin_page`）。AstrBot 自动注入 `window.AstrBotPluginView`，页面等待 `bridge.ready()` 后再通过 Bridge 调用公开 Web API，无需自行加载 SDK。
 
 ## 许可证
 

@@ -69,7 +69,7 @@ def _read_draft(data: dict) -> dict:
     raw = data.get("draft")
     if not isinstance(raw, dict):
         raise ValueError("工作台草稿格式无效")
-    draft = {}
+    draft: dict[str, str | list[str]] = {}
     for key, limit in _DRAFT_LIMITS.items():
         value = raw.get(key, "")
         if not isinstance(value, str) or len(value) > limit:

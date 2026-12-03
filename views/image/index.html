@@ -4,10 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>文生图工作台</title>
-<!-- AstrBot 会给此 SDK 地址添加工作台所需的参数。 -->
-<script src="/api/plugin/page/bridge-sdk.js"></script>
 <link rel="stylesheet" href="./style.css">
-<script src="./index.js" defer></script>
+<script type="module" src="./index.js"></script>
 </head>
 <body>
 <div class="wrap">
@@ -173,7 +171,7 @@
         </label>
 
         <label class="field full">
-          <span>模型推荐参数 <em>JSON 或纯文本，会注入到 draw 工具描述</em></span>
+          <span>模型推荐参数 <em>JSON 或纯文本，会同步到 AI 绘图工具描述</em></span>
           <textarea id="c_preset" class="tall" placeholder='{"steps": 8, "guidance": 1, "size": "832x1216", "notes": "..."}'></textarea>
           <div class="hint-inline">JSON 写法能被解析出兜底值；notes 字段是给 AI 看的说明</div>
         </label>

@@ -71,7 +71,7 @@ def workbench_size_presets(default_size: str, lo: int, hi: int) -> list[dict[str
             ("16:9", "1024x576"), ("9:16", "576x1024"),
             ("方形", "768x768"), ("方形", "512x512"),
         ])
-    presets = {}
+    presets: dict[str, dict[str, str]] = {}
     for label, size in candidates:
         if size and normalize_size(size, "", lo, hi) == size:
             presets.setdefault(size, {"label": label, "value": size})

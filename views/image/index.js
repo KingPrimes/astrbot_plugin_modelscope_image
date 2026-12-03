@@ -1,6 +1,6 @@
 (function () {
   const $ = (id) => document.getElementById(id);
-  let bridge = window.AstrBotPluginView || window.AstrBotPluginPage || null;
+  let bridge = window.AstrBotPluginView || null;
   let stepMin = 1, stepMax = 50;
   let guidMin = 1, guidMax = 20;
   let currentModel = '';
@@ -452,7 +452,7 @@
     try {
       const d = unwrap(await bridge.apiPost('page/loras', { entries: loraEntries }));
       setLoraEntries(d.entries);
-      setLoraMeta('已保存 ' + loraEntries.length + ' 条，draw 工具描述已同步刷新', 'ok');
+      setLoraMeta('已保存 ' + loraEntries.length + ' 条，AI 绘图工具描述已同步刷新', 'ok');
     } catch (e) {
       setLoraMeta('保存失败：' + e.message, 'err');
     }
@@ -677,7 +677,7 @@
 
   // ── 启动 ────────────────────────────────────────────
   function waitBridge(timeoutMs) {
-    const pick = () => window.AstrBotPluginView || window.AstrBotPluginPage || null;
+    const pick = () => window.AstrBotPluginView || null;
     const now = pick();
     if (now) return Promise.resolve(now);
     return new Promise((resolve) => {
@@ -745,7 +745,12 @@
       setMeta('cfg_meta', 'Bridge 未注入：请从 AstrBot 插件的「页面」入口打开本页', 'err');
       return;
     }
-    try { if (bridge.ready) await bridge.ready(); } catch (_) {}
+    try {
+      await bridge.ready();
+    } catch (error) {
+      setMeta('cfg_meta', '视图初始化失败：' + (error.message || '无法连接 AstrBot'), 'err');
+      return;
+    }
     await Promise.all([loadConfig(), loadLoras()]);
     $('model_open').disabled = false;
     $('lora_search').disabled = false;
