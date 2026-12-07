@@ -1,7 +1,7 @@
 name: astrbot_plugin_modelscope_image
 display_name: 魔搭社区文生图
-desc: 接入魔搭社区文生图模型，AI 可自主调节尺寸/步数/引导系数/种子/负向提示词。自带工作台页面，可改配置、试画。
-version: v1.0.3
+desc: 接入魔搭、OpenAI、NewAPI 及 Gemini 文生图接口，支持多接口故障切换、绘图工作台和图片历史。
+version: v2.0.0
 author: KingPrimes
 repo: https://github.com/KingPrimes/astrbot_plugin_modelscope_image
 astrbot_version: ">=4.30.0"
@@ -9,7 +9,7 @@ views:
   - name: image
     target: plugin_page
     title: 文生图工作台
-    description: 配置魔搭绘图模型、管理 LoRA 并试画
+    description: 配置绘图接口、管理魔搭 LoRA、查看历史及试画
 category: 工具
 tags:
   - 文生图

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .providers import LEGACY_PROVIDER
+
 IMAGE_TOOL_NAME = "llm_modelscope_generate_image"
 
 
@@ -105,9 +107,19 @@ def build_image_tool_schema(plugin, usable_loras: list[dict]) -> tuple[str, dict
                 + "\n".join(styles)
             ),
         }
-    description = build_tool_description(
-        plugin.model, plugin.preset_notes, plugin.p_size, plugin.p_steps, plugin.p_guidance
-    )
+    active = plugin.active_provider
+    if active.protocol == LEGACY_PROVIDER:
+        description = build_tool_description(
+            plugin.model, plugin.preset_notes, plugin.p_size, plugin.p_steps, plugin.p_guidance
+        )
+    else:
+        fields = ["prompt"] if active.protocol == "chat_completions" else ["prompt", "aspect"]
+        properties = {key: properties[key] for key in fields}
+        description = (
+            f"Generate an image with {active.model} from a textual scene description. "
+            "AstrBot runs the tool in the background. An available backup interface may "
+            "handle the request. Check the completion result for delivery status."
+        )
     return description, {
         "type": "object",
         "properties": properties,

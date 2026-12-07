@@ -1,12 +1,30 @@
 {
+    "default_provider": {
+        "description": "默认绘图接口 ID",
+        "type": "string",
+        "default": "modelscope",
+        "hint": "可在工作台「配置」页选择默认接口。modelscope 代表原有魔搭接口。"
+    },
+    "provider_profiles": {
+        "description": "备用及自定义绘图接口",
+        "type": "text",
+        "default": "[]",
+        "hint": "在工作台「配置」页管理多套接口及其顺序。高级配置使用 JSON 数组，请妥善保管其中的 API Key。"
+    },
+    "modelscope_position": {
+        "description": "魔搭接口的备用排序位置",
+        "type": "int",
+        "default": 8,
+        "hint": "可在工作台调整。以 0 为第一位。"
+    },
     "api_url": {
-        "description": "API 接口地址",
+        "description": "魔搭 API 接口地址",
         "type": "string",
         "default": "https://api-inference.modelscope.cn/",
         "hint": "魔搭的推理服务地址，保持默认即可。"
     },
     "api_key": {
-        "description": "API 密钥",
+        "description": "魔搭 API 密钥",
         "type": "string",
         "hint": "前往 modelscope.cn 注册并绑定阿里云账号后，在「访问令牌」页面获取。",
         "default": "",

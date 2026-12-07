@@ -43,7 +43,7 @@
           </div>
           <textarea id="prompt" maxlength="2000" aria-describedby="prompt_count" placeholder="描述画面主体、环境、构图和光线"></textarea>
         </div>
-        <div class="prompt-field">
+        <div class="prompt-field" data-modelscope-option>
           <div class="prompt-label">
             <label for="negative">负向提示词</label>
             <span id="negative_count">0 / 4000</span>
@@ -60,39 +60,39 @@
     <div class="workbench-columns">
       <div>
         <section class="card workbench-card" aria-labelledby="draw_model_title">
-          <h2 id="draw_model_title">模型与 LoRA</h2>
+          <h2 id="draw_model_title">绘图接口</h2>
           <div class="workbench-model">
             <span>当前绘图模型</span>
             <strong id="test_model">载入中…</strong>
           </div>
-          <fieldset class="workbench-fields workbench-loras" id="lora_fields" disabled>
+          <fieldset class="workbench-fields workbench-loras" id="lora_fields" data-modelscope-option disabled>
             <legend>LoRA</legend>
             <div class="chips" id="test_lora_chips"></div>
             <div class="hint-inline" id="test_lora_hint"></div>
           </fieldset>
         </section>
-        <section class="card workbench-card" aria-labelledby="draw_options_title">
+        <section class="card workbench-card" id="draw_options" aria-labelledby="draw_options_title">
           <h2 id="draw_options_title">基本参数</h2>
           <fieldset class="workbench-fields workbench-options" id="option_fields" disabled>
             <div class="workbench-dimensions">
-              <label for="size">生成图片尺寸</label>
+              <label for="size" id="draw_size_label">生成图片尺寸</label>
               <input id="size" maxlength="32" placeholder="832x1216">
               <div class="chips" id="size_chips" aria-label="预置尺寸"></div>
               <p class="hint-inline" id="size_hint"></p>
             </div>
-            <div class="seed-field">
+            <div class="seed-field" data-modelscope-option>
               <label for="seed">随机种子</label>
               <div class="seed-controls">
                 <input id="seed" type="number" min="-1" max="2147483647" step="1" placeholder="-1">
                 <button type="button" class="ghost" id="random_seed">随机</button>
               </div>
             </div>
-            <div class="numeric-field">
+            <div class="numeric-field" data-modelscope-option>
               <label for="steps">采样步数 <span id="steps_hint"></span></label>
               <input id="steps" type="number" min="1" max="50" step="1" placeholder="8">
               <input id="steps_slider" type="range" min="1" max="50" step="1" aria-label="调整采样步数">
             </div>
-            <div class="numeric-field">
+            <div class="numeric-field" data-modelscope-option>
               <label for="guidance">引导系数（CFG） <span id="guidance_hint"></span></label>
               <input id="guidance" type="number" min="1" max="20" step="0.01" placeholder="1">
               <input id="guidance_slider" type="range" min="1" max="20" step="0.05" aria-label="调整引导系数">
@@ -131,8 +131,21 @@
 
   <!-- 配置 -->
   <section class="panel" data-panel="config">
+    <section class="provider-settings" aria-labelledby="provider_title">
+      <div class="provider-header">
+        <h2 id="provider_title">绘图接口</h2>
+        <button type="button" class="action-button" id="save" disabled>保存配置</button>
+      </div>
+      <div class="provider-toolbar">
+        <label class="field"><span>默认接口</span><select id="provider_default" disabled></select></label>
+        <button type="button" class="ghost" id="provider_add" disabled>添加接口</button>
+      </div>
+      <h3 id="provider_order_title">备用顺序</h3>
+      <ol class="provider-list" id="provider_list" aria-labelledby="provider_order_title"></ol>
+      <p class="meta" id="cfg_meta" role="status"></p>
+    </section>
     <div class="card">
-      <h2>配置 <button type="button" class="action-button" id="save">保存配置</button></h2>
+      <h2>魔搭接口与通用设置</h2>
       <div class="grid">
         <label class="field full">
           <span>接口地址</span>
@@ -196,7 +209,6 @@
           <textarea id="c_negative" placeholder="lowres, bad anatomy, bad hands, ..."></textarea>
         </label>
       </div>
-      <div class="meta" id="cfg_meta"></div>
     </div>
   </section>
 
@@ -228,6 +240,47 @@
     </div>
   </section>
 </div>
+
+<template id="provider_template">
+  <li class="provider-row">
+    <div class="provider-header">
+      <strong data-provider-name></strong>
+      <div class="provider-actions">
+        <button type="button" class="ghost" data-move="-1" title="上移" aria-label="上移">↑</button>
+        <button type="button" class="ghost" data-move="1" title="下移" aria-label="下移">↓</button>
+        <button type="button" class="ghost" data-remove>移除</button>
+      </div>
+    </div>
+    <div class="grid" data-provider-fields>
+      <label class="field"><span>接口名称</span><input data-field="name" maxlength="60"></label>
+      <label class="field"><span>协议</span><select data-field="protocol"></select></label>
+      <label class="field full"><span>API 基础地址</span><input data-field="api_url" maxlength="512" type="url"></label>
+      <label class="field"><span>模型 ID</span><input data-field="model" maxlength="200"></label>
+      <label class="field"><span>API Key</span><input data-field="api_key" maxlength="1024" type="password" autocomplete="new-password"></label>
+      <div class="field full">
+        <div class="provider-model-controls">
+          <label class="field">
+            <span>模型列表</span>
+            <select data-field="models_path">
+              <option value="/v1/models">/v1/models</option>
+              <option value="/v1beta/models">/v1beta/models</option>
+              <option value="manual">手动指定</option>
+            </select>
+          </label>
+          <button type="button" class="ghost" data-fetch-models>获取模型</button>
+          <button type="button" class="ghost" data-more-models hidden>加载更多</button>
+        </div>
+        <label class="field provider-model-results" data-model-results hidden>
+          <span>可用模型</span>
+          <select data-model-options></select>
+        </label>
+        <p class="meta provider-model-status" data-model-status role="status" hidden></p>
+      </div>
+      <label class="field" data-size-field><span data-size-label></span><input data-field="size" maxlength="32"></label>
+      <label class="field" data-image-model><span>绘图工具模型 ID（可选）</span><input data-field="image_model" maxlength="200"></label>
+    </div>
+  </li>
+</template>
 
 <dialog class="history-dialog" id="history_dialog" aria-labelledby="history_detail_title">
   <header class="history-header">

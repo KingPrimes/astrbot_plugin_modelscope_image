@@ -67,9 +67,12 @@ def describe_draw_failure(error: Exception) -> str:
         return "这次出图超时了，未能及时拿到图片。"
     if isinstance(error, GenerateError):
         if error.content_rejected:
-            return "这次出图请求未通过魔搭的内容审核。可以换一个符合平台规则的画面描述。"
+            return "这次出图请求未通过接口的内容审核。"
         if error.http_status is not None:
-            return f"这次出图失败，魔搭接口返回了 HTTP {error.http_status}。"
+            return f"这次出图失败，接口返回了 HTTP {error.http_status}。"
+        return str(error)
+    if isinstance(error, aiohttp.ClientError):
+        return "连接绘图接口失败。"
     return "这次出图失败了，未能生成图片。"
 
 

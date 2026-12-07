@@ -29,6 +29,12 @@
   let historyPages = 1;
   let historyLoading = false;
   let historyDetailRequest = 0;
+  let providerRows = [];
+  let defaultProvider = 'modelscope';
+  let providerProtocols = {};
+  let providerLimit = 8;
+  let activeProtocol = 'modelscope';
+  let activeProvider = null;
 
   let sizePresets = [];
 
@@ -136,16 +142,21 @@
     const fields = [
       ['生成时间', historyDate.format(data.created_at)],
       ['来源', historySources[data.source]],
+      ['绘图接口', params.provider],
+      ['协议', params.protocol],
       ['模型', params.model],
+      ['绘图工具模型', params.image_model],
       ['尺寸', params.size],
+      ['请求尺寸或比例', params.requested_size],
       ['采样步数', params.steps],
       ['引导系数（CFG）', params.guidance],
       ['随机种子', params.seed],
-      ['LoRA', loras.join('\n')],
+      ['LoRA', params.loras ? loras.join('\n') : undefined],
       ['正向提示词', data.prompt],
       ['负向提示词', params.negative_prompt],
     ];
-    const terms = fields.flatMap(([label, value]) => {
+    const terms = fields.filter(([label, value]) => value !== undefined ||
+      ['生成时间', '来源', '模型', '尺寸', '正向提示词'].includes(label)).flatMap(([label, value]) => {
       const term = document.createElement('dt');
       const description = document.createElement('dd');
       term.textContent = label;
@@ -367,6 +378,191 @@
   }
 
   // ── 配置 ────────────────────────────────────────────
+  function syncProviderSelect() {
+    const select = $('provider_default');
+    select.replaceChildren(...providerRows.map((row) => {
+      const option = document.createElement('option');
+      option.value = row.id;
+      option.textContent = row.name || '未命名接口';
+      return option;
+    }));
+    select.value = defaultProvider;
+  }
+
+  function bindProviderModels(fields, profile) {
+    const fetch = fields.querySelector('[data-fetch-models]');
+    const more = fields.querySelector('[data-more-models]');
+    const results = fields.querySelector('[data-model-results]');
+    const select = fields.querySelector('[data-model-options]');
+    const status = fields.querySelector('[data-model-status]');
+    const input = fields.querySelector('[data-field="model"]');
+    const models = new Map();
+    let request = 0;
+    let nextPage = '';
+
+    function report(message, error = false) {
+      status.textContent = message;
+      status.hidden = !message;
+      status.classList.toggle('err', error);
+    }
+
+    function reset() {
+      request += 1;
+      nextPage = '';
+      models.clear();
+      select.replaceChildren();
+      results.hidden = true;
+      more.hidden = true;
+      more.disabled = false;
+      fetch.hidden = profile.models_path === 'manual';
+      fetch.disabled = false;
+      report('');
+    }
+
+    async function load(pageToken) {
+      if (!profile.api_url.trim()) {
+        report('请先填写 API 基础地址。', true);
+        return;
+      }
+      if (!pageToken) reset();
+      const sequence = ++request;
+      fetch.disabled = more.disabled = true;
+      report('正在获取模型…');
+      try {
+        const data = unwrap(await bridge.apiPost('page/providers/models', {
+          id: profile.id,
+          api_url: profile.api_url.trim(),
+          protocol: profile.protocol,
+          models_path: profile.models_path,
+          api_key: profile.api_key.trim(),
+          page_token: pageToken,
+        }));
+        if (sequence !== request || !fields.isConnected) return;
+        for (const item of data.items) models.set(item.id, item.label);
+        const placeholder = new Option('请选择模型', '');
+        placeholder.disabled = true;
+        select.replaceChildren(placeholder, ...Array.from(models).sort(
+          ([left], [right]) => left.localeCompare(right),
+        ).map(([id, label]) => new Option(label && label !== id ? label + ' · ' + id : id, id)));
+        select.value = models.has(input.value) ? input.value : '';
+        nextPage = data.next_page_token === pageToken ? '' : data.next_page_token;
+        results.hidden = models.size === 0;
+        more.hidden = !nextPage;
+        report(models.size ? '' : '暂无模型，可手动填写模型 ID。');
+      } catch (error) {
+        if (sequence === request) report(error.message || '获取模型失败，可手动填写模型 ID。', true);
+      } finally {
+        if (sequence === request) fetch.disabled = more.disabled = false;
+      }
+    }
+
+    fetch.addEventListener('click', () => load(''));
+    more.addEventListener('click', () => load(nextPage));
+    select.addEventListener('change', () => {
+      input.value = profile.model = select.value;
+    });
+    input.addEventListener('input', () => { select.value = models.has(input.value) ? input.value : ''; });
+    reset();
+    return reset;
+  }
+
+  function renderProviders() {
+    syncProviderSelect();
+    const rows = providerRows.map((profile, index) => {
+      const row = $('provider_template').content.firstElementChild.cloneNode(true);
+      const legacy = profile.id === 'modelscope';
+      const title = row.querySelector('[data-provider-name]');
+      const setTitle = () => { title.textContent = profile.name || '未命名接口'; };
+      setTitle();
+      const fields = row.querySelector('[data-provider-fields]');
+      fields.hidden = legacy;
+      if (!legacy) {
+        const modelsPath = fields.querySelector('[data-field="models_path"]');
+        const suggestedPath = () => profile.protocol === 'gemini' ? '/v1beta/models' : '/v1/models';
+        profile.models_path ||= suggestedPath();
+        const resetModels = bindProviderModels(fields, profile);
+        const protocol = fields.querySelector('[data-field="protocol"]');
+        for (const [id, label] of Object.entries(providerProtocols)) {
+          const option = document.createElement('option');
+          option.value = id;
+          option.textContent = label;
+          protocol.appendChild(option);
+        }
+        const size = fields.querySelector('[data-field="size"]');
+        const syncFields = () => {
+          fields.querySelector('[data-size-field]').hidden = profile.protocol === 'chat_completions';
+          fields.querySelector('[data-image-model]').hidden = profile.protocol !== 'responses';
+          fields.querySelector('[data-size-label]').textContent = profile.protocol === 'gemini' ? '默认比例（可选）' : '默认尺寸（可选）';
+          size.placeholder = profile.protocol === 'gemini' ? '1:1 / 16:9' : '1024x1024 / auto';
+        };
+        for (const input of fields.querySelectorAll('[data-field]')) {
+          const key = input.dataset.field;
+          input.value = profile[key] || '';
+          if (key === 'api_key') input.placeholder = profile.saved ? '已配置，留空不改' : '请输入 API Key';
+          input.addEventListener('input', () => {
+            const previous = profile[key];
+            profile[key] = input.value;
+            if (key === 'name') { setTitle(); syncProviderSelect(); }
+            if (key === 'protocol') {
+              const previousPath = previous === 'gemini' ? '/v1beta/models' : '/v1/models';
+              if (profile.models_path === previousPath) {
+                modelsPath.value = profile.models_path = suggestedPath();
+              }
+              profile.size = '';
+              size.value = '';
+              syncFields();
+            }
+            if (['api_url', 'api_key', 'protocol', 'models_path'].includes(key)) resetModels();
+          });
+        }
+        syncFields();
+      }
+      for (const button of row.querySelectorAll('[data-move]')) {
+        const target = index + Number(button.dataset.move);
+        button.disabled = target < 0 || target >= providerRows.length;
+        button.addEventListener('click', () => {
+          [providerRows[index], providerRows[target]] = [providerRows[target], providerRows[index]];
+          renderProviders();
+        });
+      }
+      const remove = row.querySelector('[data-remove]');
+      remove.hidden = legacy;
+      remove.addEventListener('click', () => {
+        providerRows.splice(index, 1);
+        if (defaultProvider === profile.id) defaultProvider = 'modelscope';
+        renderProviders();
+      });
+      return row;
+    });
+    $('provider_list').replaceChildren(...rows);
+    $('provider_add').disabled = providerRows.length > providerLimit;
+  }
+
+  function addProvider() {
+    const id = 'provider-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+    providerRows.push({ id, name: '新接口', protocol: 'images', api_url: '', model: '', api_key: '', size: '', image_model: '' });
+    renderProviders();
+  }
+
+  function syncActiveProvider(effective) {
+    const previous = activeProvider;
+    activeProvider = effective.provider || null;
+    activeProtocol = activeProvider?.protocol || 'modelscope';
+    const isModelscope = activeProtocol === 'modelscope';
+    for (const field of document.querySelectorAll('[data-modelscope-option]')) field.hidden = !isModelscope;
+    $('draw_options').hidden = activeProtocol === 'chat_completions';
+    $('draw_size_label').textContent = activeProtocol === 'gemini' ? '图片比例' : '生成图片尺寸';
+    if (previous && activeProvider && previous.id !== activeProvider.id) $('size').value = '';
+    if (activeProvider) $('test_model').textContent = activeProvider.name + ' · ' + activeProvider.model;
+    if (!isModelscope) {
+      const ratios = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9'];
+      const sizes = activeProtocol === 'gemini' ? ratios : ['auto', '1024x1024', '1024x1536', '1536x1024'];
+      sizePresets = sizes.map((value) => ({ value, label: value }));
+      $('size').placeholder = activeProvider.size || (activeProtocol === 'gemini' ? '自动比例' : '自动尺寸');
+      $('size_hint').textContent = '留空使用接口默认值';
+    }
+  }
+
   async function loadConfig() {
     try {
       const c = unwrap(await bridge.apiGet('page/config', {}));
@@ -384,6 +580,16 @@
       $('c_show_params').checked = !!c.show_params;
       $('c_preset').value = c.model_preset || '';
       $('c_negative').value = c.default_negative_prompt || '';
+      if (Array.isArray(c.provider_profiles)) {
+        providerProtocols = c.provider_protocols || {};
+        providerLimit = c.provider_limit || 8;
+        providerRows = c.provider_profiles.map((profile) => ({ ...profile, saved: true, api_key: '' }));
+        providerRows.splice(c.modelscope_position ?? providerRows.length, 0, { id: 'modelscope', name: '魔搭社区' });
+        defaultProvider = c.default_provider || 'modelscope';
+        renderProviders();
+        $('provider_default').disabled = false;
+      }
+      $('save').disabled = false;
 
       const eff = c.effective || {};
       setCurrentModel(eff.model || c.model || '');
@@ -412,6 +618,7 @@
       $('steps').placeholder = eff.preset_steps ?? 8;
       $('guidance').placeholder = eff.preset_guidance ?? 1;
       $('negative').placeholder = eff.negative_prompt || '留空使用配置中的默认负向提示词';
+      syncActiveProvider(eff);
       renderSizeChips();
       syncParameterSliders();
     } catch (e) {
@@ -438,6 +645,11 @@
       };
       const key = $('c_api_key').value.trim();
       if (key) body.api_key = key;
+      if (providerRows.length) {
+        body.provider_profiles = providerRows.filter((row) => row.id !== 'modelscope').map(({ saved, ...row }) => row);
+        body.default_provider = defaultProvider;
+        body.modelscope_position = providerRows.findIndex((row) => row.id === 'modelscope');
+      }
 
       const r = unwrap(await bridge.apiPost('page/config', body));
       setMeta('cfg_meta', '已保存：' + (r.saved || []).join('、') + ' · 立即生效', 'ok');
@@ -458,7 +670,7 @@
   function setCurrentModel(model) {
     currentModel = model;
     $('lora_model').textContent = model || '（未知）';
-    $('test_model').textContent = model || '（未知）';
+    $('test_model').textContent = activeProvider ? activeProvider.name + ' · ' + activeProvider.model : model || '（未知）';
   }
 
   function setLoraEntries(entries) {
@@ -671,8 +883,10 @@
 
     const params = data.params || {};
     const lines = [
-      params.model ? '模型 ' + params.model : '',
-      params.size + ' · ' + params.steps + ' 步 · CFG ' + params.guidance + ' · Seed ' + params.seed,
+      [params.provider, params.model].filter(Boolean).join(' · '),
+      [params.size, params.steps != null ? params.steps + ' 步' : '',
+        params.guidance != null ? 'CFG ' + params.guidance : '',
+        params.seed != null ? 'Seed ' + params.seed : ''].filter(Boolean).join(' · '),
       params.loras?.length ? 'LoRA ' + params.loras.join(' + ') : '',
     ];
     $('params').textContent = lines.filter(Boolean).join('\n');
@@ -822,6 +1036,8 @@
     showTab(initialTab);
 
     $('save').addEventListener('click', saveConfig);
+    $('provider_add').addEventListener('click', addProvider);
+    $('provider_default').addEventListener('change', () => { defaultProvider = $('provider_default').value; });
     $('history_refresh').addEventListener('click', () => loadHistory(historyPage));
     $('history_prev').addEventListener('click', () => loadHistory(historyPage - 1));
     $('history_next').addEventListener('click', () => loadHistory(historyPage + 1));

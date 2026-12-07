@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import re
 import time
 from contextvars import Context
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 import aiohttp
 from astrbot.api import logger
@@ -41,6 +42,17 @@ from .model_catalog import (
     search_catalog,
 )
 from .param_utils import workbench_size_presets
+from .provider_models import list_provider_models
+from .providers import (
+    DEFAULT_MODELSCOPE_URL,
+    MAX_PROFILES,
+    MODEL_LIST_PATHS,
+    PROTOCOLS,
+    http_base_url,
+    modelscope_position,
+    provider_api_key,
+    read_providers,
+)
 
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
 
@@ -202,6 +214,38 @@ class ImageWebApi:
             ["GET"],
             "文生图页面：读取魔搭图片模型的版本分类",
         )
+        register(
+            f"{PAGE_API_PREFIX}/providers/models",
+            self.get_provider_models,
+            ["POST"],
+            "文生图页面：读取自定义接口的模型列表",
+        )
+
+    async def get_provider_models(self) -> dict:
+        if not request.username:
+            return _err("请登录 AstrBot 控制台后获取模型。")
+        data = await request.json(default={})
+        if not isinstance(data, dict):
+            return _err("模型列表查询参数无效。")
+        fields = ("id", "api_url", "protocol", "models_path", "api_key", "page_token")
+        limits = (64, 512, 32, 32, 1024, 2048)
+        values = [data.get(key, "") for key in fields]
+        if any(not isinstance(value, str) or len(value) > limit
+               for value, limit in zip(values, limits, strict=True)):
+            return _err("模型列表查询参数无效。")
+        identifier, api_url, protocol, models_path, api_key, page_token = values
+        if protocol not in PROTOCOLS or models_path not in MODEL_LIST_PATHS:
+            return _err("请选择有效的协议和模型列表路径。")
+        try:
+            api_url = http_base_url(api_url.strip())
+            api_key = provider_api_key(
+                api_key.strip(), identifier, api_url, protocol, self.plugin.providers,
+            )
+            return _ok(await list_provider_models(api_url, api_key, protocol, models_path, page_token))
+        except ValueError as exc:
+            return _err(str(exc))
+        except (aiohttp.ClientError, TimeoutError):
+            return _err("无法连接模型列表接口，可手动填写模型 ID。")
 
     async def search_models(self) -> dict:
         return await self._search_image_catalog("Checkpoint")
@@ -295,8 +339,19 @@ class ImageWebApi:
         p = self.plugin
         cfg = p.config if isinstance(p.config, dict) else {}
         key = str(cfg.get("api_key") or "").strip()
+        profiles = []
+        for profile in p.providers:
+            public = asdict(profile)
+            del public["api_key"]
+            profiles.append(public)
+        active = p.active_provider
         return _ok(
             {
+                "provider_profiles": profiles,
+                "default_provider": p.default_provider,
+                "modelscope_position": p.modelscope_position,
+                "provider_protocols": PROTOCOLS,
+                "provider_limit": MAX_PROFILES,
                 "api_url": str(cfg.get("api_url") or ""),
                 "api_key_masked": _mask_key(key),
                 "has_key": bool(key),
@@ -312,6 +367,8 @@ class ImageWebApi:
                 # 解析后的实际生效值，方便对照
                 "effective": {
                     "model": p.model,
+                    "provider": {"id": active.id, "name": active.name, "model": active.model,
+                                 "protocol": active.protocol, "size": active.size},
                     "default_size": p.default_size,
                     "preset_size": p.p_size,
                     "preset_steps": p.p_steps,
@@ -329,7 +386,9 @@ class ImageWebApi:
     # ── POST config ──────────────────────────────────────
 
     async def save_config(self) -> dict:
-        data = await request.json(default={}) or {}
+        data = await request.json(default={})
+        if not isinstance(data, dict):
+            return _err("配置格式无效。")
         p = self.plugin
         updated: dict = {}
 
@@ -359,6 +418,32 @@ class ImageWebApi:
         if new_key and "****" not in new_key:
             updated["api_key"] = new_key
 
+        try:
+            if "model" in updated and not MODEL_ID_RE.fullmatch(updated["model"]):
+                raise ValueError("魔搭模型 ID 必须是「作者/名称」格式。")
+            if "api_url" in updated:
+                old_url = http_base_url(p.api_url)
+                updated["api_url"] = http_base_url(updated["api_url"] or DEFAULT_MODELSCOPE_URL)
+                if p.api_key and updated["api_url"] != old_url and "api_key" not in updated:
+                    raise ValueError("魔搭接口地址已更改，请重新填写 API Key。")
+            if any(key in data for key in ("provider_profiles", "default_provider", "modelscope_position")):
+                if not request.username:
+                    return _err("请登录 AstrBot 控制台后保存接口。")
+                default = data.get("default_provider", p.default_provider)
+                profiles = read_providers(
+                    data.get("provider_profiles", p.config.get("provider_profiles")),
+                    default, p.providers,
+                )
+                updated["provider_profiles"] = json.dumps(
+                    [asdict(profile) for profile in profiles], ensure_ascii=False, indent=2,
+                )
+                updated["default_provider"] = default
+                updated["modelscope_position"] = modelscope_position(
+                    data.get("modelscope_position", p.modelscope_position), profiles,
+                )
+        except (TypeError, ValueError) as exc:
+            return _err(str(exc))
+
         if not updated:
             return _err("没有需要保存的改动")
 
@@ -370,7 +455,7 @@ class ImageWebApi:
                 saver(updated)
         except Exception as exc:
             logger.error("保存配置失败：%s", exc)
-            return _err(f"保存失败：{exc}")
+            return _err("保存配置失败，请查看插件日志。")
 
         # 关键：本插件把配置解析成实例属性，必须重新解析才能生效
         try:
@@ -478,7 +563,7 @@ class ImageWebApi:
 
         started = time.monotonic()
         try:
-            url, used = await p._generate(
+            generated, used = await p._generate(
                 prompt,
                 size=str(data.get("size", "") or "").strip(),
                 steps=_int(data.get("steps"), 0),
@@ -494,11 +579,12 @@ class ImageWebApi:
             logger.error("页面出图失败：%s", exc)
             return _err(str(exc))
 
+        source_url = generated if isinstance(generated, str) else None
         try:
-            raw, mime = await download_image(url)
+            raw, mime = await download_image(generated) if isinstance(generated, str) else generated
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             logger.error("下载图片失败：%s", exc)
-            return _err(f"图片下载失败：{exc}", params=used, source_url=url)
+            return _err(f"图片下载失败：{exc}", params=used, source_url=source_url)
 
         elapsed = int((time.monotonic() - started) * 1000)
         await p.save_image_history(raw, mime, "workbench", prompt, used)
@@ -515,7 +601,7 @@ class ImageWebApi:
                 "bytes": len(raw),
                 "elapsed_ms": elapsed,
                 "params": used,
-                "source_url": url,
+                "source_url": source_url,
             }
         )
 

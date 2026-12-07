@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 import aiohttp
 from astrbot.api import FunctionTool, ToolExecResult, logger
 from astrbot.api.agents import AstrAgentContext, ContextWrapper
-from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import Image, Plain
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star
@@ -40,7 +40,7 @@ from .core.constants import (
     STEP_MIN,
 )
 from .core.image_history import ImageHistory
-from .core.image_result import download_image, download_image_content
+from .core.image_result import download_image, download_image_content, make_image_content
 from .core.lora_store import (
     classify_lora_request,
     load_lora_store,
@@ -58,11 +58,19 @@ from .core.param_utils import (
     parse_model_preset,
     parse_range,
 )
+from .core.provider_client import generate_with_provider
+from .core.providers import (
+    DEFAULT_MODELSCOPE_URL,
+    LEGACY_PROVIDER,
+    ImageProvider,
+    modelscope_position,
+    read_providers,
+)
 
 if TYPE_CHECKING:
     from .core.web_api import ImageWebApi
 
-_MISSING_API_KEY = "尚未配置魔搭 API 密钥，请在插件配置中填写并保存。"
+_MISSING_API_KEY = "尚未配置绘图接口的 API Key，请在插件配置中填写并保存。"
 _LEGACY_PRESET_NOTES = (
     "WAI-illustrious 系列是 SDXL 动漫底模。guidance 建议 4-7，低于 4 容易跑偏、高于 8 画面发硬；"
     "steps 20-35 足够，超过 40 收益很小。竖版人像 832x1216、横版 1216x832、半身特写 1024x1024。"
@@ -91,7 +99,7 @@ class ModelScopeImagePlugin(Star):
 
         self._image_tool = ModelScopeGenerateImageTool(
             name=tool_schema.IMAGE_TOOL_NAME,
-            description="Generate an image with ModelScope.",
+            description="Generate an image with the configured image model.",
             parameters={"type": "object", "properties": {}},
             plugin=self,
             is_background_task=True,
@@ -146,10 +154,14 @@ class ModelScopeImagePlugin(Star):
         单独抽出来是因为本插件不在运行期读 self.config，而是**启动时解析成属性**。
         页面改完配置后要重新调一次这里，否则新值不会生效。
         """
+        default_provider = str(config.get("default_provider") or LEGACY_PROVIDER).strip()
+        self.providers = read_providers(config.get("provider_profiles"), default_provider)
+        self.default_provider = default_provider
+        self.modelscope_position = modelscope_position(config.get("modelscope_position"), self.providers)
         self.api_key = str(config.get("api_key") or "").strip()
         self.model = str(config.get("model") or "").strip()
         self.api_url = str(
-            config.get("api_url") or "https://api-inference.modelscope.cn/"
+            config.get("api_url") or DEFAULT_MODELSCOPE_URL
         ).rstrip("/") + "/"
         self.show_params = bool(config.get("show_params", True))
 
@@ -220,6 +232,18 @@ class ModelScopeImagePlugin(Star):
             tool_schema.build_image_tool_schema(self, self._usable_loras())
         )
 
+    def provider_order(self) -> tuple[ImageProvider, ...]:
+        legacy = ImageProvider(LEGACY_PROVIDER, "魔搭社区", LEGACY_PROVIDER, self.api_url,
+                               self.model, self.api_key, self.p_size)
+        index = self.modelscope_position
+        configured = (*self.providers[:index], legacy, *self.providers[index:])
+        return tuple(sorted(configured, key=lambda item: item.id != self.default_provider))
+
+    @property
+    def active_provider(self) -> ImageProvider:
+        order = self.provider_order()
+        return next((item for item in order if item.api_key), order[0])
+
     @filter.on_llm_request()
     async def prepare_image_tool(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         """同步本次请求中的公开工具字段，保留宿主的权限检查对象。
@@ -276,8 +300,9 @@ class ModelScopeImagePlugin(Star):
         seed: int = -1,
         negative_prompt: str = "",
         lora_names: str = "",
-    ) -> tuple[str, dict]:
-        """统一出图入口。返回 (图片URL, 实际使用的参数)。"""
+        aspect: str = "",
+    ) -> tuple[str | tuple[bytes, str], dict]:
+        """使用默认接口出图，接口故障时按配置顺序尝试备用接口。"""
         prompt = (prompt or "").strip()
         if not prompt:
             raise ValueError("提示词不能为空")
@@ -285,8 +310,53 @@ class ModelScopeImagePlugin(Star):
             raise ValueError(
                 f"提示词长度 {len(prompt)} 字符，超过接口上限 {PROMPT_MAX_LEN}，请精简后再试"
             )
-        if not self.api_key:
+        providers = [item for item in self.provider_order() if item.api_key]
+        if not providers:
             raise ValueError(_MISSING_API_KEY)
+        failures = []
+        timeout_seconds = self.timeout_seconds
+        fallback_aspect = aspect
+        if not fallback_aspect and size and size.casefold() != "auto":
+            fallback_aspect = size
+        for index, provider in enumerate(providers):
+            try:
+                if provider.protocol == LEGACY_PROVIDER:
+                    legacy_size = (self._parse_aspect(aspect) or size) if index == 0 else self._parse_aspect(fallback_aspect)
+                    image, used = await self._generate_modelscope(
+                        prompt, legacy_size, steps if index == 0 else 0,
+                        guidance if index == 0 else 0, seed if index == 0 else -1,
+                        negative_prompt if index == 0 else "", lora_names if index == 0 else "",
+                        retry=index + 1 == len(providers),
+                    )
+                    if index + 1 < len(providers):
+                        try:
+                            image = await download_image(image)
+                        except (ValueError, aiohttp.ClientError) as exc:
+                            raise GenerateError("无法读取魔搭返回的图片。", retryable=True) from exc
+                else:
+                    async with asyncio.timeout(timeout_seconds):
+                        image, used = await generate_with_provider(
+                            provider, prompt, size if index == 0 else "",
+                            aspect if index == 0 else fallback_aspect, timeout_seconds,
+                        )
+            except (TimeoutError, aiohttp.ClientError, GenerateError) as exc:
+                if isinstance(exc, GenerateError) and not (
+                    exc.retryable or (not exc.content_rejected and exc.http_status in {401, 403, 404, 405})
+                ):
+                    raise
+                if len(providers) == 1:
+                    raise
+                failure = describe_draw_failure(exc)
+                logger.warning("绘图接口「%s」失败：%s", provider.name, failure)
+                failures.append(f"{provider.name}：{failure}")
+            else:
+                return image, {**used, "provider": provider.name, "protocol": provider.protocol}
+        raise GenerateError("所有可用绘图接口均未出图。 " + " ".join(failures))
+
+    async def _generate_modelscope(
+        self, prompt: str, size: str, steps: int, guidance: float, seed: int,
+        negative_prompt: str, lora_names: str, *, retry: bool,
+    ) -> tuple[str, dict]:
         model, api_url, api_key = self.model, self.api_url, self.api_key
         timeout_seconds = self.timeout_seconds
 
@@ -344,7 +414,8 @@ class ModelScopeImagePlugin(Star):
         # 没钉（seed=-1）时每次尝试都取新随机种子，避免同一个种子反复撞同一个失败。
         pinned_seed = seed_i if seed_i >= 0 else None
 
-        for attempt in range(1, GENERATE_MAX_ATTEMPTS + 1):
+        max_attempts = GENERATE_MAX_ATTEMPTS if retry else 1
+        for attempt in range(1, max_attempts + 1):
             used = dict(base)
             used["seed"] = (
                 pinned_seed if pinned_seed is not None else random.randint(1, SEED_MAX)
@@ -368,7 +439,7 @@ class ModelScopeImagePlugin(Star):
                 used["size"], used["steps"], used["guidance"], used["seed"],
                 "有" if used["negative_prompt"] else "无",
                 used["loras"] or "无",
-                f"｜第 {attempt}/{GENERATE_MAX_ATTEMPTS} 次" if attempt > 1 else "",
+                f"｜第 {attempt}/{max_attempts} 次" if attempt > 1 else "",
             )
 
             try:
@@ -391,7 +462,7 @@ class ModelScopeImagePlugin(Star):
                     )
                 return url, used
 
-            if not err.retryable or attempt >= GENERATE_MAX_ATTEMPTS:
+            if not err.retryable or attempt >= max_attempts:
                 raise err
 
             remain = deadline - time.monotonic()
@@ -404,7 +475,7 @@ class ModelScopeImagePlugin(Star):
 
             logger.warning(
                 "出图失败（第 %d/%d 次）：%s；%.1f 秒后%s重试",
-                attempt, GENERATE_MAX_ATTEMPTS, err, RETRY_DELAY,
+                attempt, max_attempts, err, RETRY_DELAY,
                 "沿用指定 seed" if pinned_seed is not None else "换 seed",
             )
             await asyncio.sleep(RETRY_DELAY)
@@ -439,14 +510,14 @@ class ModelScopeImagePlugin(Star):
                 },
                 ensure_ascii=False,
             )
-        if not self.api_key:
+        if not self.active_provider.api_key:
             return json.dumps(
                 {
                     "ok": False,
                     "reason": "missing_api_key",
                     "message": _MISSING_API_KEY,
                     "instruction": (
-                        "Ask the user to configure the ModelScope API key in the plugin settings. "
+                        "Ask the user to configure an image API key in the plugin settings. "
                         "Retry only after it has been configured."
                     ),
                 },
@@ -464,7 +535,7 @@ class ModelScopeImagePlugin(Star):
             s.strip() for s in str(lora_names or "").replace("，", ",").split(",") if s.strip()
         ]
         loras_matched: list[str] = []
-        if requested_loras:
+        if requested_loras and self.active_provider.protocol == LEGACY_PROVIDER:
             accepted, not_found, overflow = classify_lora_request(
                 requested_loras, self._load_lora_store().get("entries", []), self.model
             )
@@ -510,9 +581,9 @@ class ModelScopeImagePlugin(Star):
             loras_matched = accepted
 
         try:
-            url, used = await self._generate(
+            generated, used = await self._generate(
                 prompt,
-                size=self._parse_aspect(aspect),
+                aspect=aspect,
                 steps=steps,
                 guidance=guidance,
                 seed=seed,
@@ -540,23 +611,39 @@ class ModelScopeImagePlugin(Star):
         result = {
             "ok": True,
             "status": "succeeded",
-            "image_url": url,
-            "loras": loras_matched,
-            "instruction": "Send this image to the user using image_url. Generation is complete.",
+            "loras": loras_matched if used.get("protocol", LEGACY_PROVIDER) == LEGACY_PROVIDER else [],
         }
         if self.show_params:
             result["parameters"] = used
             result["summary"] = format_params(used)
-        try:
-            image = await download_image_content(url)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("出图成功，但无法附加画面供 LLM 查看：%s", exc)
-            result["image_attached"] = False
-            result["warning"] = (
-                "The image was generated, but its visual content could not be attached. "
-                "Use image_url to send it; do not claim to have inspected the image."
-            )
-            return json.dumps(result, ensure_ascii=False)
+        if isinstance(generated, str):
+            result["image_url"] = generated
+            result["instruction"] = "Send this image to the user using image_url. Generation is complete."
+            try:
+                image = await download_image_content(generated)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("出图成功，但无法附加画面供 LLM 查看：%s", exc)
+                result["image_attached"] = False
+                result["warning"] = (
+                    "The image was generated, but its visual content could not be attached. "
+                    "Use image_url to send it; do not claim to have inspected the image."
+                )
+                return json.dumps(result, ensure_ascii=False)
+        else:
+            image = make_image_content(*generated)
+            chain = MessageChain()
+            if self.show_params:
+                chain.chain.append(Plain(format_params(used)))
+            chain.chain.append(Image.fromBase64(image.data))
+            try:
+                await event.send(chain)
+            except Exception:  # noqa: BLE001
+                logger.exception("尝试发送生成的图片失败")
+                result["image_sent"] = False
+                result["instruction"] = "Image generation succeeded, but delivery to the chat failed."
+            else:
+                result["image_sent"] = True
+                result["instruction"] = "The image has already been delivered to the user."
         result["image_attached"] = True
         await self.save_image_history(image.data, image.mimeType, "tool", prompt, used)
         return CallToolResult(
@@ -578,12 +665,8 @@ class ModelScopeImagePlugin(Star):
             )
             return
 
-        # 命令里的 -a 是比例说法，_generate 只认具体尺寸，这里换算一次
-        if "aspect" in opts:
-            opts["size"] = self._parse_aspect(opts.pop("aspect"))
-
         try:
-            url, used = await self._generate(prompt, **opts)
+            generated, used = await self._generate(prompt, **opts)
         except asyncio.CancelledError:
             logger.warning("命令出图被取消（多为工具超时）")
             raise
@@ -592,11 +675,18 @@ class ModelScopeImagePlugin(Star):
             yield event.plain_result(f"出图失败：{e}")
             return
 
+        if not isinstance(generated, str):
+            raw, mime = generated
+            await self.save_image_history(raw, mime, "command", prompt, used)
+            yield event.chain_result(
+                [Plain(f"提示词：{prompt}\n{format_params(used)}"), Image.fromBytes(raw)]
+            )
+            return
         yield event.chain_result(
-            [Plain(f"提示词：{prompt}\n{format_params(used)}"), Image.fromURL(url)]
+            [Plain(f"提示词：{prompt}\n{format_params(used)}"), Image.fromURL(generated)]
         )
         try:
-            raw, mime = await download_image(url)
+            raw, mime = await download_image(generated)
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             logger.warning("下载命令生成的图片以保存历史失败：%s", exc)
         else:
