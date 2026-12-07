@@ -1,4 +1,4 @@
-"""astrbot_plugin_modelscope_image 插件页面（配置 + 试画）的后端 API。
+"""astrbot_plugin_modelscope_image 插件页面的后端 API。
 
 路由   /{插件名}/page/xxx
 读请求 await request.json(default={})
@@ -25,13 +25,12 @@ from astrbot.api.web import request
 from .constants import (
     LORA_MAX_ENTRIES,
     LORA_MAX_PER_CALL,
-    MAX_IMAGE_BYTES,
     MODEL_ID_RE,
     NEGATIVE_PROMPT_MAX_LEN,
     PLUGIN_NAME,
     PROMPT_MAX_LEN,
 )
-from .image_result import sniff_image_mime as _sniff_mime
+from .image_result import download_image
 from .model_catalog import (
     CATALOG_PAGE_SIZE,
     CATALOG_URL,
@@ -160,6 +159,18 @@ class ImageWebApi:
             self.update_workbench,
             ["POST"],
             "文生图页面：保存草稿或启动后台出图",
+        )
+        register(
+            f"{PAGE_API_PREFIX}/history",
+            self.get_history,
+            ["GET"],
+            "文生图页面：分页读取历史图片缩略图",
+        )
+        register(
+            f"{PAGE_API_PREFIX}/history/detail",
+            self.get_history_detail,
+            ["GET"],
+            "文生图页面：读取历史原图及生成参数",
         )
         register(
             f"{PAGE_API_PREFIX}/loras",
@@ -483,33 +494,14 @@ class ImageWebApi:
             logger.error("页面出图失败：%s", exc)
             return _err(str(exc))
 
-        # 魔搭返回的是临时地址，浏览器直接引用可能失效或被盗链挡，
-        # 由服务端下载后转 base64 更稳
         try:
-            timeout = aiohttp.ClientTimeout(total=60, sock_connect=15)
-            async with (
-                aiohttp.ClientSession(timeout=timeout) as session,
-                session.get(url) as resp,
-            ):
-                if resp.status >= 400:
-                    return _err(
-                        f"图片下载失败：HTTP {resp.status}", params=used, source_url=url
-                    )
-                raw = await resp.read()
-        except Exception as exc:  # noqa: BLE001
+            raw, mime = await download_image(url)
+        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             logger.error("下载图片失败：%s", exc)
-            return _err(f"图片下载异常：{exc}", params=used, source_url=url)
-
-        if not raw:
-            return _err("图片是空的", params=used, source_url=url)
-        if len(raw) > MAX_IMAGE_BYTES:
-            return _err(
-                f"图片 {len(raw) / 1024 / 1024:.1f}MB，超过页面能承受的上限",
-                params=used,
-                source_url=url,
-            )
+            return _err(f"图片下载失败：{exc}", params=used, source_url=url)
 
         elapsed = int((time.monotonic() - started) * 1000)
+        await p.save_image_history(raw, mime, "workbench", prompt, used)
         logger.info(
             "页面出图成功 耗时=%dms 大小=%d字节 seed=%s",
             elapsed,
@@ -519,13 +511,40 @@ class ImageWebApi:
         return _ok(
             {
                 "image_b64": base64.b64encode(raw).decode("ascii"),
-                "mime": _sniff_mime(raw),
+                "mime": mime,
                 "bytes": len(raw),
                 "elapsed_ms": elapsed,
                 "params": used,
                 "source_url": url,
             }
         )
+
+    async def get_history(self) -> dict:
+        if not request.username:
+            return _err("请登录 AstrBot 控制台后查看图片历史。")
+        try:
+            page = int(request.query.get("page", "1"))
+        except (TypeError, ValueError):
+            return _err("页码必须是正整数")
+        if page < 1:
+            return _err("页码必须是正整数")
+        try:
+            return _ok(await asyncio.to_thread(self.plugin.image_history.page, page))
+        except OSError as exc:
+            logger.warning("读取出图历史失败：%s", exc)
+            return _err("读取图片历史失败，请重试。")
+
+    async def get_history_detail(self) -> dict:
+        if not request.username:
+            return _err("请登录 AstrBot 控制台后查看图片历史。")
+        item_id = request.query.get("id", "")
+        try:
+            return _ok(await asyncio.to_thread(self.plugin.image_history.read, item_id))
+        except FileNotFoundError:
+            return _err("这张图片已过期或不存在，请刷新历史。")
+        except (OSError, TypeError, ValueError) as exc:
+            logger.warning("读取历史图片失败：%s", exc)
+            return _err("读取历史图片失败，请重试。")
 
     # ── LoRA 白名单 ──────────────────────────────────────
 

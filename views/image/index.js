@@ -23,6 +23,12 @@
   let lastResultSummary = '';
   let workbenchJob = null;
   let workbenchPoll = null;
+  let activeTab = 'test';
+  let bridgeReady = false;
+  let historyPage = 1;
+  let historyPages = 1;
+  let historyLoading = false;
+  let historyDetailRequest = 0;
 
   let sizePresets = [];
 
@@ -30,6 +36,7 @@
   const TAB_STORAGE_KEY = 'astrbot_plugin_modelscope_image_active_tab';
 
   function showTab(name) {
+    activeTab = name;
     document.querySelectorAll('.tab').forEach((t) => {
       t.classList.toggle('active', t.dataset.tab === name);
     });
@@ -37,6 +44,7 @@
       p.classList.toggle('active', p.dataset.panel === name);
     });
     try { localStorage.setItem(TAB_STORAGE_KEY, name); } catch (_) {}
+    if (name === 'history' && bridgeReady) loadHistory(historyPage);
   }
 
   function unwrap(resp) {
@@ -59,6 +67,116 @@
     const node = $(el);
     node.textContent = msg;
     node.className = 'meta' + (kind ? ' ' + kind : '');
+  }
+
+  const historySources = { workbench: '工作台', command: '聊天命令 /mdi', tool: 'LLM 工具' };
+  const historyDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+
+  function historyStatus(id, message, kind = '') {
+    setMeta(id, message, kind);
+    $(id).hidden = !message;
+  }
+
+  function renderHistory(items) {
+    const cards = items.map((item) => {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'history-card';
+      card.setAttribute('aria-haspopup', 'dialog');
+      const thumbnail = document.createElement('img');
+      thumbnail.alt = '';
+      thumbnail.loading = 'lazy';
+      thumbnail.src = 'data:image/webp;base64,' + item.thumbnail_b64;
+      const caption = document.createElement('span');
+      const time = document.createElement('strong');
+      time.textContent = historyDate.format(item.created_at);
+      const info = document.createElement('small');
+      info.textContent = [historySources[item.source], item.size].filter(Boolean).join(' · ');
+      caption.append(time, info);
+      card.append(thumbnail, caption);
+      card.addEventListener('click', () => openHistoryDetail(item.id));
+      return card;
+    });
+    $('history_grid').replaceChildren(...cards);
+  }
+
+  function updateHistoryControls() {
+    $('history_refresh').disabled = historyLoading;
+    $('history_prev').disabled = historyLoading || historyPage <= 1;
+    $('history_next').disabled = historyLoading || historyPage >= historyPages;
+  }
+
+  async function loadHistory(page) {
+    if (historyLoading) return;
+    historyLoading = true;
+    updateHistoryControls();
+    historyStatus('history_status', '正在读取图片历史…', 'busy');
+    try {
+      const data = unwrap(await bridge.apiGet('page/history', { page }));
+      renderHistory(data.items);
+      historyPage = data.page;
+      historyPages = data.pages;
+      $('history_page').textContent = `第 ${historyPage} / ${historyPages} 页 · 共 ${data.total} 张`;
+      $('history_pages').hidden = data.total === 0;
+      historyStatus('history_status', data.total ? '' : '暂无历史图片。');
+    } catch (error) {
+      historyStatus('history_status', '读取图片历史失败：' + (error.message || '请重试'), 'err');
+    } finally {
+      historyLoading = false;
+      updateHistoryControls();
+    }
+  }
+
+  function renderHistoryDetail(data) {
+    const params = data.params;
+    const loras = (params.loras || []).map((id) => {
+      const weight = params.lora_weights?.[id];
+      return weight == null ? id : `${id}（权重 ${weight}）`;
+    });
+    const fields = [
+      ['生成时间', historyDate.format(data.created_at)],
+      ['来源', historySources[data.source]],
+      ['模型', params.model],
+      ['尺寸', params.size],
+      ['采样步数', params.steps],
+      ['引导系数（CFG）', params.guidance],
+      ['随机种子', params.seed],
+      ['LoRA', loras.join('\n')],
+      ['正向提示词', data.prompt],
+      ['负向提示词', params.negative_prompt],
+    ];
+    const terms = fields.flatMap(([label, value]) => {
+      const term = document.createElement('dt');
+      const description = document.createElement('dd');
+      term.textContent = label;
+      description.textContent = value == null || value === '' ? '无' : value;
+      return [term, description];
+    });
+    $('history_params').replaceChildren(...terms);
+    const source = 'data:' + data.mime + ';base64,' + data.image_b64;
+    $('history_image').src = source;
+    const download = $('history_download');
+    const extension = data.mime === 'image/jpeg' ? 'jpg' : data.mime === 'image/webp' ? 'webp' : 'png';
+    download.href = source;
+    download.download = 'modelscope-' + data.id + '.' + extension;
+    $('history_detail').hidden = false;
+  }
+
+  async function openHistoryDetail(id) {
+    const dialog = $('history_dialog');
+    const current = ++historyDetailRequest;
+    $('history_detail').hidden = true;
+    historyStatus('history_detail_status', '正在读取图片详情…', 'busy');
+    dialog.showModal();
+    try {
+      const data = unwrap(await bridge.apiGet('page/history/detail', { id }));
+      if (!dialog.open || current !== historyDetailRequest) return;
+      renderHistoryDetail(data);
+      historyStatus('history_detail_status', '');
+    } catch (error) {
+      if (!dialog.open || current !== historyDetailRequest) return;
+      historyStatus('history_detail_status', error.message || '读取图片详情失败。', 'err');
+    }
   }
 
   function modelElement(tag, className, text) {
@@ -704,6 +822,15 @@
     showTab(initialTab);
 
     $('save').addEventListener('click', saveConfig);
+    $('history_refresh').addEventListener('click', () => loadHistory(historyPage));
+    $('history_prev').addEventListener('click', () => loadHistory(historyPage - 1));
+    $('history_next').addEventListener('click', () => loadHistory(historyPage + 1));
+    $('history_close').addEventListener('click', () => $('history_dialog').close());
+    $('history_dialog').addEventListener('close', () => {
+      if ($('history_dialog').open) return;
+      $('history_image').removeAttribute('src');
+      $('history_download').removeAttribute('href');
+    });
     $('model_open').addEventListener('click', () => openModelPicker(false));
     $('lora_search').addEventListener('click', () => openModelPicker(true));
     $('model_search').addEventListener('submit', (event) => {
@@ -743,14 +870,18 @@
     bridge = bridge || (await waitBridge(4000));
     if (!bridge) {
       setMeta('cfg_meta', 'Bridge 未注入：请从 AstrBot 插件的「页面」入口打开本页', 'err');
+      historyStatus('history_status', '请从 AstrBot 插件详情页打开工作台。', 'err');
       return;
     }
     try {
       await bridge.ready();
     } catch (error) {
       setMeta('cfg_meta', '视图初始化失败：' + (error.message || '无法连接 AstrBot'), 'err');
+      historyStatus('history_status', '无法连接 AstrBot。', 'err');
       return;
     }
+    bridgeReady = true;
+    if (activeTab === 'history') loadHistory(historyPage);
     await Promise.all([loadConfig(), loadLoras()]);
     $('model_open').disabled = false;
     $('lora_search').disabled = false;

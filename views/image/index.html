@@ -16,6 +16,7 @@
       <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M12 2l1.8 6.2L20 10l-6.2 1.8L12 18l-1.8-6.2L4 10l6.2-1.8L12 2z"/></svg>
       专业生图
     </button>
+    <button class="tab" data-tab="history" type="button">图片历史</button>
     <button class="tab" data-tab="config" type="button">
       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
         <line x1="4" y1="6" x2="20" y2="6"/><circle cx="9" cy="6" r="2" fill="currentColor" stroke="none"/>
@@ -112,6 +113,20 @@
         <pre id="params" class="hidden"></pre>
       </section>
     </div>
+  </section>
+
+  <section class="panel" data-panel="history" aria-labelledby="history_title">
+    <header class="history-header">
+      <h2 id="history_title">图片历史</h2>
+      <button type="button" class="ghost" id="history_refresh" disabled>刷新</button>
+    </header>
+    <p class="meta" id="history_status" role="status" hidden></p>
+    <div class="history-grid" id="history_grid"></div>
+    <nav class="history-pages" aria-label="图片历史分页" id="history_pages" hidden>
+      <button type="button" class="ghost" id="history_prev" disabled>上一页</button>
+      <span id="history_page"></span>
+      <button type="button" class="ghost" id="history_next" disabled>下一页</button>
+    </nav>
   </section>
 
   <!-- 配置 -->
@@ -213,6 +228,21 @@
     </div>
   </section>
 </div>
+
+<dialog class="history-dialog" id="history_dialog" aria-labelledby="history_detail_title">
+  <header class="history-header">
+    <h2 id="history_detail_title">图片详情</h2>
+    <button type="button" class="model-close" id="history_close" aria-label="关闭图片详情" autofocus>×</button>
+  </header>
+  <p class="meta" id="history_detail_status" role="status" hidden></p>
+  <div class="history-detail" id="history_detail" hidden>
+    <figure class="history-original">
+      <img id="history_image" alt="历史生成原图">
+      <a class="result-download" id="history_download" download>下载原图</a>
+    </figure>
+    <dl id="history_params"></dl>
+  </div>
+</dialog>
 
 <dialog class="model-picker" id="model_picker" aria-labelledby="model_title">
   <div class="model-picker-layout">

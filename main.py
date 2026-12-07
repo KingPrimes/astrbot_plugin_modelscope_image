@@ -39,7 +39,8 @@ from .core.constants import (
     STEP_MAX,
     STEP_MIN,
 )
-from .core.image_result import download_image_content
+from .core.image_history import ImageHistory
+from .core.image_result import download_image, download_image_content
 from .core.lora_store import (
     classify_lora_request,
     load_lora_store,
@@ -86,6 +87,7 @@ class ModelScopeImagePlugin(Star):
         self.config = config
         self._update_legacy_defaults(config)
         self._load_config(config)
+        self.image_history = ImageHistory(self._lora_store_path().parent / "image_history")
 
         self._image_tool = ModelScopeGenerateImageTool(
             name=tool_schema.IMAGE_TOOL_NAME,
@@ -254,6 +256,16 @@ class ModelScopeImagePlugin(Star):
         """当前绘图模型可用的白名单条目（enabled 且 base_model 匹配）。"""
         return usable_loras(self._load_lora_store().get("entries", []), self.model)
 
+    async def save_image_history(
+        self, image_data: bytes | str, mime: str, source: str, prompt: str, params: dict,
+    ) -> None:
+        try:
+            await asyncio.to_thread(
+                self.image_history.save, image_data, mime, source, prompt.strip(), params,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("保存出图历史失败（%s）：%s", source, exc)
+
     # ==================================================================== 出图
     async def _generate(
         self,
@@ -321,6 +333,8 @@ class ModelScopeImagePlugin(Star):
             else None
         )
         base["loras"] = list(loras_dict.keys())
+        if isinstance(loras_payload, dict):
+            base["lora_weights"] = loras_payload
 
         deadline = time.monotonic() + timeout_seconds
         # aiohttp 的 total 比自身 deadline 略大，保证插件自己的超时先触发（能给出友好提示）
@@ -544,6 +558,7 @@ class ModelScopeImagePlugin(Star):
             )
             return json.dumps(result, ensure_ascii=False)
         result["image_attached"] = True
+        await self.save_image_history(image.data, image.mimeType, "tool", prompt, used)
         return CallToolResult(
             content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=False)), image]
         )
@@ -580,3 +595,9 @@ class ModelScopeImagePlugin(Star):
         yield event.chain_result(
             [Plain(f"提示词：{prompt}\n{format_params(used)}"), Image.fromURL(url)]
         )
+        try:
+            raw, mime = await download_image(url)
+        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+            logger.warning("下载命令生成的图片以保存历史失败：%s", exc)
+        else:
+            await self.save_image_history(raw, mime, "command", prompt, used)

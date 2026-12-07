@@ -20,7 +20,7 @@ def sniff_image_mime(raw: bytes | bytearray, fallback: str = "image/png") -> str
     return fallback
 
 
-async def download_image_content(url: str) -> ImageContent:
+async def download_image(url: str) -> tuple[bytes, str]:
     """读取有大小及时间限制的图片，不携带魔搭 API 密钥。"""
     timeout = aiohttp.ClientTimeout(total=60, sock_connect=15)
     async with (
@@ -38,4 +38,9 @@ async def download_image_content(url: str) -> ImageContent:
     mime = sniff_image_mime(raw, fallback="")
     if not mime:
         raise ValueError("图片为空或不是支持的 PNG、JPEG、WebP 格式")
+    return bytes(raw), mime
+
+
+async def download_image_content(url: str) -> ImageContent:
+    raw, mime = await download_image(url)
     return ImageContent(type="image", data=base64.b64encode(raw).decode("ascii"), mimeType=mime)
