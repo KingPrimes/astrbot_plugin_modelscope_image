@@ -30,6 +30,7 @@
   let historyLoading = false;
   let historyDetailRequest = 0;
   let providerRows = [];
+  const collapsedProviders = new Set();
   let defaultProvider = 'modelscope';
   let providerProtocols = {};
   let providerLimit = 8;
@@ -502,17 +503,35 @@
     return reset;
   }
 
+  function bindConfigDisclosure(toggle, content, onToggle) {
+    toggle.addEventListener('click', () => {
+      const expanded = content.hidden;
+      toggle.setAttribute('aria-expanded', String(expanded));
+      content.hidden = !expanded;
+      onToggle?.(expanded);
+    });
+  }
+
   function renderProviders() {
     syncProviderSelect();
     const rows = providerRows.map((profile, index) => {
       const row = $('provider_template').content.firstElementChild.cloneNode(true);
       const legacy = profile.id === 'modelscope';
-      const title = row.querySelector('[data-provider-name]');
+      const name = row.querySelector('[data-provider-name]');
+      const toggle = row.querySelector('[data-provider-toggle]');
+      const title = legacy ? name : toggle;
       const setTitle = () => { title.textContent = profile.name || '未命名接口'; };
       setTitle();
       const fields = row.querySelector('[data-provider-fields]');
-      fields.hidden = legacy;
+      fields.hidden = legacy || collapsedProviders.has(profile.id);
       if (!legacy) {
+        fields.id = 'provider-fields-' + profile.id;
+        toggle.setAttribute('aria-controls', fields.id);
+        toggle.setAttribute('aria-expanded', String(!fields.hidden));
+        bindConfigDisclosure(toggle, fields, (expanded) => {
+          if (expanded) collapsedProviders.delete(profile.id);
+          else collapsedProviders.add(profile.id);
+        });
         const modelsPath = fields.querySelector('[data-field="models_path"]');
         const suggestedPath = () => profile.protocol === 'gemini' ? '/v1beta/models' : '/v1/models';
         profile.models_path ||= suggestedPath();
@@ -573,6 +592,7 @@
       const remove = row.querySelector('[data-remove]');
       remove.hidden = legacy;
       remove.addEventListener('click', () => {
+        collapsedProviders.delete(profile.id);
         providerRows.splice(index, 1);
         if (defaultProvider === profile.id) defaultProvider = 'modelscope';
         renderProviders();
@@ -1349,6 +1369,8 @@
     if (!document.querySelector('.panel[data-panel="' + initialTab + '"]')) initialTab = 'test';
     showTab(initialTab);
 
+    bindConfigDisclosure($('provider_toggle'), $('provider_config'));
+    bindConfigDisclosure($('modelscope_toggle'), $('modelscope_config'));
     $('save').addEventListener('click', saveConfig);
     $('provider_add').addEventListener('click', addProvider);
     $('provider_default').addEventListener('change', () => { defaultProvider = $('provider_default').value; });

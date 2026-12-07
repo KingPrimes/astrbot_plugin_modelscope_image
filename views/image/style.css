@@ -199,11 +199,25 @@ pre {
   white-space: pre-wrap; word-break: break-all; color: var(--muted);
 }
 .hidden { display: none; }
-[data-modelscope-option][hidden], #draw_options[hidden], .provider-settings [hidden] { display: none; }
+[data-modelscope-option][hidden], #draw_options[hidden], [data-panel="config"] [hidden] { display: none; }
+.config-toggle {
+  display: inline-flex; align-items: center; gap: 8px; width: 100%; min-height: 32px;
+  padding: 4px 2px; border: 0; border-radius: 4px; background: transparent;
+  color: inherit; font: inherit; text-align: left; overflow-wrap: anywhere; cursor: pointer;
+}
+.config-toggle::before {
+  content: ""; flex: 0 0 7px; height: 7px; margin: 0 3px;
+  border-right: 2px solid currentColor; border-bottom: 2px solid currentColor;
+  transform: rotate(-45deg);
+}
+.config-toggle[aria-expanded="true"]::before { transform: rotate(45deg); }
+.config-toggle:hover { color: var(--accent); }
+.config-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .provider-settings { margin-bottom: 20px; }
 .provider-header, .provider-toolbar, .provider-actions { display: flex; align-items: center; gap: 8px; }
 .provider-header, .provider-toolbar { justify-content: space-between; }
-.provider-header h2 { font-size: 16px; margin: 0; }
+.provider-header h2 { flex: 1; font-size: 16px; margin: 0; }
+#cfg_meta:empty { margin: 0; }
 .provider-toolbar { margin-top: 10px; align-items: end; }
 .provider-toolbar label { flex: 1; max-width: 360px; }
 .provider-toolbar button { min-height: 40px; white-space: nowrap; }
@@ -211,9 +225,11 @@ pre {
 .provider-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .provider-row { min-width: 0; padding: 10px 12px; background: var(--card);
   border: 1px solid var(--border); border-radius: 8px; }
-.provider-row strong { min-width: 0; overflow-wrap: anywhere; }
+.provider-row strong { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .provider-row .grid { margin-top: 8px; }
 .provider-row .field { min-width: 0; }
+.modelscope-settings h2 { margin: 0; }
+.modelscope-settings > .grid { margin-top: 14px; }
 .provider-model-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
 .provider-model-controls label { flex: 1 1 140px; }
 .provider-model-controls button { min-height: 40px; white-space: nowrap; }

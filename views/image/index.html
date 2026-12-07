@@ -211,20 +211,22 @@
   <section class="panel" data-panel="config">
     <section class="provider-settings" aria-labelledby="provider_title">
       <div class="provider-header">
-        <h2 id="provider_title">绘图接口</h2>
+        <h2 id="provider_title"><button type="button" class="config-toggle" id="provider_toggle" aria-expanded="true" aria-controls="provider_config">绘图接口</button></h2>
         <button type="button" class="action-button" id="save" disabled>保存配置</button>
       </div>
-      <div class="provider-toolbar">
-        <label class="field"><span>默认接口</span><select id="provider_default" disabled></select></label>
-        <button type="button" class="ghost" id="provider_add" disabled>添加接口</button>
-      </div>
-      <h3 id="provider_order_title">备用顺序</h3>
-      <ol class="provider-list" id="provider_list" aria-labelledby="provider_order_title"></ol>
       <p class="meta" id="cfg_meta" role="status"></p>
+      <div id="provider_config">
+        <div class="provider-toolbar">
+          <label class="field"><span>默认接口</span><select id="provider_default" disabled></select></label>
+          <button type="button" class="ghost" id="provider_add" disabled>添加接口</button>
+        </div>
+        <h3 id="provider_order_title">备用顺序</h3>
+        <ol class="provider-list" id="provider_list" aria-labelledby="provider_order_title"></ol>
+      </div>
     </section>
-    <div class="card">
-      <h2>魔搭接口与通用设置</h2>
-      <div class="grid">
+    <div class="card modelscope-settings">
+      <h2><button type="button" class="config-toggle" id="modelscope_toggle" aria-expanded="true" aria-controls="modelscope_config">魔搭接口与通用设置</button></h2>
+      <div class="grid" id="modelscope_config">
         <label class="field full">
           <span>接口地址</span>
           <input id="c_api_url" placeholder="https://api-inference.modelscope.cn/">
@@ -326,7 +328,7 @@
 <template id="provider_template">
   <li class="provider-row">
     <div class="provider-header">
-      <strong data-provider-name></strong>
+      <strong data-provider-name><button type="button" class="config-toggle" data-provider-toggle></button></strong>
       <div class="provider-actions">
         <button type="button" class="ghost" data-move="-1" title="上移" aria-label="上移">↑</button>
         <button type="button" class="ghost" data-move="1" title="下移" aria-label="下移">↓</button>
