@@ -134,7 +134,10 @@ def parse_model_preset(raw: str) -> tuple[dict, str]:
 def format_params(used: dict) -> str:
     """把实际参数回显给用户，seed 可以直接拿来复现。"""
     if used.get("protocol", "modelscope") != "modelscope":
-        return "｜".join(str(used[key]) for key in ("provider", "model", "size") if used.get(key)) + "\n"
+        fields = [str(used[key]) for key in ("provider", "model", "size") if used.get(key)]
+        if used.get("quality"):
+            fields.append(f"画质 {used['quality']}")
+        return "｜".join(fields) + "\n"
     line = (
         f"{used['size']}｜{used['steps']} 步｜CFG {used['guidance']}"
         f"｜seed {used['seed']}"

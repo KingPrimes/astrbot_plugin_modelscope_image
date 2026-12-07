@@ -14,10 +14,10 @@ import aiohttp
 from PIL import Image
 
 from .constants import MAX_IMAGE_BYTES, SIZE_RE
-from .image_result import download_image, validate_image
+from .image_result import ReferenceImage, download_image, validate_image
 from .ms_client import GenerateError
 from .param_utils import parse_aspect
-from .providers import GEMINI_RATIOS, ImageProvider, valid_size
+from .providers import GEMINI_RATIOS, QUALITY_PROTOCOLS, ImageProvider, valid_size
 
 _MAX_JSON_BYTES = 2 * MAX_IMAGE_BYTES
 _MARKDOWN_IMAGE = re.compile(r"!\[[^\]\n]*\]\((data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+|https?://[^\s)]+)\)")
@@ -129,34 +129,40 @@ def _response_image(protocol: str, payload: dict) -> tuple[str, str]:
     raise GenerateError("接口没有返回可用图片，请检查模型是否支持此协议的文生图。", retryable=True)
 
 
-def _default_or_requested_size(provider: ImageProvider, size: str, aspect: str) -> str:
-    protocol = provider.protocol
-    if protocol == "chat_completions":
-        return ""
-    size = size.strip().lower().replace("×", "x")
-    if valid_size(protocol, size):
-        return size
-    ratio = aspect.strip().replace("：", ":")
-    if protocol == "gemini" and ratio in GEMINI_RATIOS:
-        return ratio
-    if protocol != "gemini" and ratio in GEMINI_RATIOS:
-        width, height = map(int, ratio.split(":"))
-        if width == height:
-            return "1024x1024"
-        return "1024x1536" if width < height else "1536x1024"
-    if match := SIZE_RE.fullmatch(size or parse_aspect(aspect)):
+_ASPECT_VALUES = {ratio: int(ratio.split(":")[0]) / int(ratio.split(":")[1]) for ratio in GEMINI_RATIOS}
+
+
+def _requested_ratio(aspect: str) -> str:
+    aspect = aspect.strip().replace("：", ":")
+    if aspect in _ASPECT_VALUES:
+        return aspect
+    if match := SIZE_RE.fullmatch(parse_aspect(aspect)):
         width, height = map(int, match.groups())
-        if protocol == "gemini":
-            return min(GEMINI_RATIOS, key=lambda ratio: abs(
-                width / height - int(ratio.split(":")[0]) / int(ratio.split(":")[1])
-            ))
-        if width == height:
-            return "1024x1024"
-        return "1024x1536" if width < height else "1536x1024"
-    return provider.size
+        if height:
+            return min(_ASPECT_VALUES, key=lambda ratio: abs(width / height - _ASPECT_VALUES[ratio]))
+    return ""
 
 
-def _request(provider: ImageProvider, prompt: str, size: str) -> tuple[str, dict, dict]:
+def _openai_size(provider: ImageProvider, size: str, aspect: str) -> tuple[str, str]:
+    if valid_size(provider.protocol, size):
+        return size, ""
+    ratio = _requested_ratio(aspect) or (provider.aspect if not provider.size else "")
+    if not ratio:
+        return provider.size, ""
+    value = _ASPECT_VALUES[ratio]
+    if value == 1:
+        return "1024x1024", ratio
+    model = provider.image_model or provider.model
+    if model.rsplit("/", 1)[-1].startswith(("gpt-image-2", "chatgpt-image-latest")):
+        width, height = (1536, round(96 / value) * 16) if value > 1 else (round(96 * value) * 16, 1536)
+        return f"{width}x{height}", ratio
+    return ("1024x1536" if value < 1 else "1536x1024"), ratio
+
+
+def _request(
+    provider: ImageProvider, prompt: str, size: str, aspect: str = "", quality: str = "",
+    *, reference_images: tuple[ReferenceImage, ...] = (), operation: str = "generate",
+) -> tuple[str, dict, dict | aiohttp.FormData]:
     base = provider.api_url
     model = provider.model
     protocol = provider.protocol
@@ -164,18 +170,42 @@ def _request(provider: ImageProvider, prompt: str, size: str) -> tuple[str, dict
     if version not in {"v1", "v1beta"}:
         base += "/v1beta" if protocol == "gemini" else "/v1"
     headers = {"Authorization": f"Bearer {provider.api_key}"}
+    encoded = [
+        (mime, base64.b64encode(raw).decode("ascii"))
+        for raw, mime in reference_images
+    ] if protocol != "images" else []
     if protocol == "gemini":
         config: dict = {"responseModalities": ["TEXT", "IMAGE"]}
+        image_config = {}
+        if aspect:
+            image_config["aspectRatio"] = aspect
         if size:
-            config["imageConfig"] = {"aspectRatio": size}
+            image_config["imageSize"] = size
+        if image_config:
+            config["imageConfig"] = image_config
         url = f"{base}/models/{model}:generateContent"
+        parts = [{"text": prompt}] + [
+            {"inlineData": {"mimeType": mime, "data": data}}
+            for mime, data in encoded
+        ]
         return url, {"x-goog-api-key": provider.api_key}, {
-            "contents": [{"parts": [{"text": prompt}]}], "generationConfig": config,
+            "contents": [{"parts": parts}], "generationConfig": config,
         }
     if protocol == "images":
         body = {"model": model, "prompt": prompt, "n": 1}
         if size:
             body["size"] = size
+        if quality:
+            body["quality"] = quality
+        if reference_images:
+            form = aiohttp.FormData()
+            for key, value in body.items():
+                form.add_field(key, str(value))
+            field = "image" if len(reference_images) == 1 else "image[]"
+            extensions = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
+            for index, (raw, mime) in enumerate(reference_images, start=1):
+                form.add_field(field, raw, filename=f"reference-{index}.{extensions[mime]}", content_type=mime)
+            return f"{base}/images/edits", headers, form
         return f"{base}/images/generations", headers, body
     if protocol == "responses":
         tool = {"type": "image_generation"}
@@ -183,25 +213,57 @@ def _request(provider: ImageProvider, prompt: str, size: str) -> tuple[str, dict
             tool["model"] = provider.image_model
         if size:
             tool["size"] = size
+        if quality:
+            tool["quality"] = quality
+        input_: str | list[dict] = prompt
+        if encoded:
+            content = [{"type": "input_text", "text": prompt}] + [
+                {"type": "input_image", "image_url": f"data:{mime};base64,{data}", "detail": "auto"}
+                for mime, data in encoded
+            ]
+            input_ = [{"role": "user", "content": content}]
+            if operation == "edit":
+                tool["action"] = "edit"
         return f"{base}/responses", headers, {
-            "model": model, "input": prompt, "tools": [tool],
+            "model": model, "input": input_, "tools": [tool],
             "tool_choice": {"type": "image_generation"},
         }
+    message: str | list[dict] = prompt
+    if encoded:
+        message = [{"type": "text", "text": prompt}] + [
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}
+            for mime, data in encoded
+        ]
     return f"{base}/chat/completions", headers, {
-        "model": model, "messages": [{"role": "user", "content": prompt}],
+        "model": model, "messages": [{"role": "user", "content": message}],
         "modalities": ["text", "image"], "stream": False,
     }
 
 
 async def generate_with_provider(
     provider: ImageProvider, prompt: str, size: str, aspect: str, timeout_seconds: int,
+    *, quality: str = "", reference_images: tuple[ReferenceImage, ...] = (), operation: str = "generate",
 ) -> tuple[tuple[bytes, str], dict]:
-    size = _default_or_requested_size(provider, size, aspect)
-    url, headers, body = _request(provider, prompt, size)
+    protocol = provider.protocol
+    size = size.strip().lower().replace("×", "x")
+    ratio = ""
+    if protocol == "gemini":
+        ratio = _requested_ratio(aspect or size) or provider.aspect or _requested_ratio(provider.size)
+        configured_size = provider.size if valid_size(protocol, provider.size) else ""
+        size = size.upper() if valid_size(protocol, size.upper()) else configured_size
+    elif protocol in QUALITY_PROTOCOLS:
+        size, ratio = _openai_size(provider, size, aspect)
+    else:
+        size = ""
+    quality = (quality or provider.quality) if protocol in QUALITY_PROTOCOLS else ""
+    url, headers, body = _request(
+        provider, prompt, size, ratio, quality, reference_images=reference_images, operation=operation,
+    )
+    payload_args = {"data": body} if isinstance(body, aiohttp.FormData) else {"json": body}
     timeout = aiohttp.ClientTimeout(total=timeout_seconds, sock_connect=30)
     async with (
         aiohttp.ClientSession(timeout=timeout) as session,
-        session.post(url, headers=headers, json=body, allow_redirects=False) as response,
+        session.post(url, headers=headers, allow_redirects=False, **payload_args) as response,
     ):
         raw = bytearray()
         limit = _MAX_JSON_BYTES if response.status < 400 else 64 * 1024
@@ -239,6 +301,13 @@ async def generate_with_provider(
     used = {"model": provider.model, "size": actual_size}
     if size:
         used["requested_size"] = size
+    if ratio:
+        used["requested_aspect"] = ratio
+    if quality:
+        used["quality"] = quality
     if provider.image_model:
         used["image_model"] = provider.image_model
+    if reference_images:
+        used["operation"] = operation
+        used["reference_count"] = len(reference_images)
     return image, used

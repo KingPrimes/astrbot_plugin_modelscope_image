@@ -26,12 +26,15 @@ from astrbot.api.web import request
 from .constants import (
     LORA_MAX_ENTRIES,
     LORA_MAX_PER_CALL,
+    MAX_IMAGE_BYTES,
+    MAX_IMAGES_PER_CALL,
+    MAX_REFERENCE_IMAGES,
     MODEL_ID_RE,
     NEGATIVE_PROMPT_MAX_LEN,
     PLUGIN_NAME,
     PROMPT_MAX_LEN,
 )
-from .image_result import download_image
+from .image_result import ReferenceImage, download_image, validate_reference_image
 from .model_catalog import (
     CATALOG_PAGE_SIZE,
     CATALOG_URL,
@@ -45,13 +48,19 @@ from .param_utils import workbench_size_presets
 from .provider_models import list_provider_models
 from .providers import (
     DEFAULT_MODELSCOPE_URL,
+    GEMINI_RATIOS,
+    IMAGE_QUALITIES,
+    LEGACY_PROVIDER,
     MAX_PROFILES,
     MODEL_LIST_PATHS,
     PROTOCOLS,
+    QUALITY_PROTOCOLS,
     http_base_url,
     modelscope_position,
     provider_api_key,
     read_providers,
+    read_timeout_seconds,
+    valid_size,
 )
 
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
@@ -65,6 +74,11 @@ _DRAFT_LIMITS = {
     "steps": 32,
     "guidance": 32,
     "seed": 32,
+    "provider_id": 64,
+    "aspect": 32,
+    "quality": 16,
+    "timeout_seconds": 16,
+    "operation": 16,
 }
 
 
@@ -129,13 +143,14 @@ class ImageWebApi:
         "model_preset": str,
         "default_negative_prompt": str,
         "timeout_seconds": int,
+        "max_images_per_call": int,
         "show_params": bool,
     }
 
     def __init__(self, plugin) -> None:
         self.plugin = plugin
         self._lora_scope: tuple[str, dict[str, str], float] | None = None
-        self._workbenches: dict[str, _Workbench] = {}
+        self._workbenches: dict[tuple[str, str], _Workbench] = {}
 
     def register(self, context) -> None:
         register = getattr(context, "register_web_api", None)
@@ -194,7 +209,7 @@ class ImageWebApi:
             f"{PAGE_API_PREFIX}/loras",
             self.save_loras,
             ["POST"],
-            "文生图页面：全量保存 LoRA 白名单并刷新工具描述",
+            "文生图页面：全量保存 LoRA 白名单",
         )
         register(
             f"{PAGE_API_PREFIX}/loras/search",
@@ -352,6 +367,10 @@ class ImageWebApi:
                 "modelscope_position": p.modelscope_position,
                 "provider_protocols": PROTOCOLS,
                 "provider_limit": MAX_PROFILES,
+                "max_images_per_call": p.max_images_per_call,
+                "max_images_limit": MAX_IMAGES_PER_CALL,
+                "reference_image_limit": MAX_REFERENCE_IMAGES,
+                "reference_image_max_bytes": MAX_IMAGE_BYTES,
                 "api_url": str(cfg.get("api_url") or ""),
                 "api_key_masked": _mask_key(key),
                 "has_key": bool(key),
@@ -412,6 +431,8 @@ class ImageWebApi:
 
         if "timeout_seconds" in updated and not (30 <= updated["timeout_seconds"] <= 3600):
             return _err("出图超时要在 30~3600 秒之间")
+        if "max_images_per_call" in updated and not 1 <= updated["max_images_per_call"] <= MAX_IMAGES_PER_CALL:
+            return _err(f"单次出图张数上限必须在 1 到 {MAX_IMAGES_PER_CALL} 之间")
 
         # 密钥：留空或回传打码值都表示不改
         new_key = str(data.get("api_key", "") or "").strip()
@@ -460,7 +481,6 @@ class ImageWebApi:
         # 关键：本插件把配置解析成实例属性，必须重新解析才能生效
         try:
             p._load_config(p.config)
-            p._refresh_tool_schema()
         except Exception as exc:
             logger.error("重新加载配置失败：%s", exc)
             return _err(f"配置已写入，但重新加载失败：{exc}")
@@ -474,7 +494,10 @@ class ImageWebApi:
         username = request.username
         if not username:
             return _err("请登录 AstrBot 控制台后打开工作台。")
-        state = self._workbenches.get(username)
+        workspace = request.query.get("workspace", "") or LEGACY_PROVIDER
+        if workspace not in (LEGACY_PROVIDER, "api"):
+            return _err("工作台类型无效")
+        state = self._workbenches.get((username, workspace))
         if state is None:
             return _ok({"draft": {}, "revision": 0, "job": None})
         payload = {"draft": state.draft, "revision": state.revision, "job": state.job}
@@ -495,7 +518,10 @@ class ImageWebApi:
         except ValueError as exc:
             return _err(str(exc))
 
-        state = self._workbenches.setdefault(username, _Workbench())
+        workspace = data.get("workspace", "") or LEGACY_PROVIDER
+        if workspace not in (LEGACY_PROVIDER, "api"):
+            return _err("工作台类型无效")
+        state = self._workbenches.setdefault((username, workspace), _Workbench())
         if revision > state.revision:
             state.draft = draft
             state.revision = revision
@@ -506,8 +532,42 @@ class ImageWebApi:
         if (state.task and not state.task.done()) or (state.job and state.job["id"] >= revision):
             return _ok({"job": state.job})
 
-        state.job = {"id": revision, "status": "running", "started_at": time.time()}
         inputs = {**draft, "lora_names": ",".join(draft["loras"])}
+        if workspace == "api":
+            provider = next((item for item in self.plugin.providers if item.id == draft["provider_id"]), None)
+            if provider is None:
+                return _err("请选择已保存的 API 绘图接口。")
+            operation = draft["operation"] or "generate"
+            if operation not in ("generate", "reference", "edit"):
+                return _err("生成方式无效。")
+            reference_items = data.get("references", [])
+            if not isinstance(reference_items, list) or len(reference_items) > MAX_REFERENCE_IMAGES:
+                return _err(f"每次最多使用 {MAX_REFERENCE_IMAGES} 张参考图。")
+            if bool(reference_items) != (operation != "generate"):
+                return _err("参考图生图或修改图片需要至少一张参考图。")
+            inputs["references"] = reference_items
+            try:
+                read_timeout_seconds(draft["timeout_seconds"])
+            except ValueError as exc:
+                return _err(str(exc))
+            if draft["size"] and not valid_size(provider.protocol, draft["size"]):
+                return _err("尺寸格式无效，请选择接口支持的尺寸。")
+            if draft["aspect"] and (
+                provider.protocol == "chat_completions" or draft["aspect"] not in GEMINI_RATIOS
+            ):
+                return _err("宽高比选项无效。")
+            if draft["quality"] and (
+                provider.protocol not in QUALITY_PROTOCOLS or draft["quality"] not in IMAGE_QUALITIES
+            ):
+                return _err("画质选项无效。")
+        elif data.get("workspace") == LEGACY_PROVIDER:
+            inputs["provider_id"] = LEGACY_PROVIDER
+        else:
+            inputs["provider_id"] = ""
+        if workspace != "api":
+            inputs.pop("timeout_seconds", None)
+            inputs.pop("operation", None)
+        state.job = {"id": revision, "status": "running", "started_at": time.time()}
         state.task = asyncio.create_task(
             self._run_workbench(state, state.job, inputs), context=Context()
         )
@@ -540,7 +600,26 @@ class ImageWebApi:
 
     async def generate(self) -> dict:
         data = await request.json(default={})
+        if isinstance(data, dict) and data.get("references") and not request.username:
+            return _err("请登录 AstrBot 控制台后使用参考图。")
         return await self._generate_image(data if isinstance(data, dict) else {})
+
+    def _read_references(self, items: list) -> tuple[ReferenceImage, ...]:
+        images = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("参考图格式无效。")
+            if item.get("type") == "upload" and isinstance(item.get("data"), str):
+                raw = item["data"]
+            elif item.get("type") == "history" and isinstance(item.get("id"), str):
+                try:
+                    raw = self.plugin.image_history.read_original(item["id"])
+                except OSError as exc:
+                    raise ValueError("所选历史图片已无法读取，请重新选择。") from exc
+            else:
+                raise ValueError("参考图来源无效。")
+            images.append(validate_reference_image(raw))
+        return tuple(images)
 
     async def _generate_image(self, data: dict) -> dict:
         p = self.plugin
@@ -563,6 +642,14 @@ class ImageWebApi:
 
         started = time.monotonic()
         try:
+            overrides = {key: str(data[key]).strip()
+                         for key in ("provider_id", "aspect", "quality") if data.get(key)}
+            timeout_seconds = read_timeout_seconds(data.get("timeout_seconds"))
+            items = data.get("references", [])
+            if not isinstance(items, list) or len(items) > MAX_REFERENCE_IMAGES:
+                return _err(f"每次最多使用 {MAX_REFERENCE_IMAGES} 张参考图。")
+            operation = data.get("operation") or "generate"
+            refs = await asyncio.to_thread(self._read_references, items) if items else ()
             generated, used = await p._generate(
                 prompt,
                 size=str(data.get("size", "") or "").strip(),
@@ -571,6 +658,9 @@ class ImageWebApi:
                 seed=_int(data.get("seed"), -1),
                 negative_prompt=str(data.get("negative_prompt", "") or "").strip(),
                 lora_names=str(data.get("lora_names", "") or "").strip(),
+                **({"api_timeout_seconds": timeout_seconds} if timeout_seconds is not None else {}),
+                **({"reference_images": refs, "operation": operation} if refs or operation != "generate" else {}),
+                **overrides,
             )
         except asyncio.CancelledError:
             logger.warning("页面出图被取消")
@@ -587,7 +677,7 @@ class ImageWebApi:
             return _err(f"图片下载失败：{exc}", params=used, source_url=source_url)
 
         elapsed = int((time.monotonic() - started) * 1000)
-        await p.save_image_history(raw, mime, "workbench", prompt, used)
+        archive_id = await p.save_image_history(raw, mime, "workbench", prompt, used)
         logger.info(
             "页面出图成功 耗时=%dms 大小=%d字节 seed=%s",
             elapsed,
@@ -602,6 +692,7 @@ class ImageWebApi:
                 "elapsed_ms": elapsed,
                 "params": used,
                 "source_url": source_url,
+                "archive_id": archive_id,
             }
         )
 
@@ -695,12 +786,6 @@ class ImageWebApi:
             )
 
         p._save_lora_store({"version": 1, "entries": cleaned})
-
-        # 白名单变了 → 刷新插件持有的工具描述与参数
-        try:
-            p._refresh_tool_schema()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("保存 LoRA 后刷新工具描述失败：%s", exc)
 
         logger.info(
             "LoRA 白名单已保存：%d 条（模型 %s）", len(cleaned), p.model

@@ -219,6 +219,17 @@ pre {
 .provider-model-controls button { min-height: 40px; white-space: nowrap; }
 .provider-model-results, .provider-model-status { margin: 8px 0 0; }
 .provider-model-status { overflow-wrap: anywhere; }
+.api-image-options { margin-top: 12px; }
+.api-reference-section { margin-top: 12px; }
+.api-reference-actions { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+#api_reference_fields { margin-top: 8px; }
+.api-reference-actions label { flex: 1 1 170px; min-width: 0; }
+.api-reference-actions input { min-width: 0; }
+.api-references { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; padding: 0; }
+.api-references li { display: grid; gap: 4px; width: 96px; min-width: 0; }
+.api-references img { width: 96px; height: 80px; object-fit: cover; border-radius: 5px; }
+.api-references span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#api_form [hidden] { display: none; }
 .provider-actions { flex: none; }
 .provider-settings button:disabled { opacity: .55; cursor: default; }
 .hint-inline { font-size: 11px; color: var(--muted); margin-top: 4px; }

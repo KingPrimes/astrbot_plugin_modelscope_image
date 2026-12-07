@@ -45,6 +45,9 @@ RETRY_DELAY = 1.5  # 重试前歇一下，给服务端缓口气
 
 # 页面展示及 LLM 画面回传共用的图片大小上限（正常出图 1~3MB）
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_REFERENCE_IMAGES = 4
+MAX_IMAGES_PER_CALL = 10
+DEFAULT_IMAGES_PER_CALL_LIMIT = 2
 
 # 比例 → 具体尺寸。
 # 全部取 Krea 2 官方支持的 8 档分辨率（krea.ai/docs），出图质量最稳——

@@ -1,4 +1,10 @@
 {
+    "max_images_per_call": {
+        "description": "LLM 单次出图张数上限",
+        "type": "int",
+        "default": 2,
+        "hint": "可设置为 1 到 10。LLM 每次调用默认生成 1 张。"
+    },
     "default_provider": {
         "description": "默认绘图接口 ID",
         "type": "string",
@@ -64,7 +70,7 @@
         "description": "模型推荐参数（给 AI 参考的样本）",
         "type": "text",
         "default": "{\n  \"steps\": 8,\n  \"guidance\": 1,\n  \"size\": \"832x1216\",\n  \"negative_prompt\": \"lowres, bad anatomy, bad hands, extra fingers, worst quality, low quality, jpeg artifacts, watermark, signature, blurry\",\n  \"notes\": \"提示词建议使用英文。采样步数与引导系数可按当前模型调整。\"\n}",
-        "hint": "这里填当前绘图模型的推荐参数，插件会在启动时把它注入到 draw 工具的描述里，AI 调参时会参考这段内容。\n\n两种写法都支持：\n【JSON 写法】能被程序解析出兜底值，不传参时就用这里的数值，notes 字段作为给 AI 的说明。字段：steps / guidance / size / negative_prompt / notes。\n【纯文本写法】整段原样给 AI 看，兜底值用内置默认（1024x1024 / 8 步 / CFG 1）。\n\n改完需要重启 AstrBot 或重载插件才生效。"
+        "hint": "JSON 字段支持 steps / guidance / size / negative_prompt / notes。可填写纯文本说明，AI 会在查询当前魔搭选项时读取说明。"
     },
     "default_negative_prompt": {
         "description": "默认负向提示词",
@@ -82,6 +88,6 @@
         "description": "单次出图超时（秒）",
         "type": "int",
         "default": 280,
-        "hint": "必须小于 AstrBot 的 agent_runner.config.misc.tool_call_timeout（默认 120 秒，太短会导致出图被砍断）。建议把那个值改成 300，这里保持 280。插件会在预算内主动放弃并回一句「排队太久」，而不是被框架强制中断后吐一堆报错。"
+        "hint": "插件的默认出图超时。自定义 API 接口可在工作台配置里单独设置，API 生图页也可覆盖本次请求的超时。"
     }
 }

@@ -1,9 +1,9 @@
 # AstrBot 魔搭文生图插件
 
-`astrbot_plugin_modelscope_image` 将魔搭社区的文生图 API 接入 AstrBot。可以在对话中让 AI 出图，也可以用 `/mdi` 命令或仪表盘里的专业生图工作台手动调参。
+`astrbot_plugin_modelscope_image` 为 AstrBot 接入魔搭社区和自定义 API 文生图服务。可以在对话中让 AI 出图，也可以用 `/mdi` 命令或仪表盘里的工作台手动调参。
 
-- **专业生图工作台**支持正向提示词、负向提示词、尺寸、采样步数、CFG、种子和 LoRA。尺寸预设会按配置允许的范围筛选，生成结果可直接下载。
-- **图片历史**按时间分页显示专业生图、`/mdi` 和 AI 工具成功生成的图片。详情可查看原图、提示词、模型、LoRA 及实际生成参数，并下载原图。
+- **工作台**提供「魔搭生图」和「API 生图」两个页面。魔搭页可调尺寸、步数、CFG、种子和 LoRA。API 页可选接口，并显示该协议支持的参数。
+- **图片历史**按时间分页显示工作台、`/mdi` 和 AI 工具成功生成的图片。详情可查看原图、提示词、模型、LoRA 及实际生成参数，并下载原图。
 - **模型目录**支持按名称或 ID 搜索魔搭模型、浏览封面和按版本筛选。
 - **多接口**可保存多套绘图服务，设定默认接口并调整备用顺序。支持魔搭、OpenAI / NewAPI 的 Images、Chat Completions、Responses 及 Gemini 原生协议。
 - **LoRA 白名单**根据当前绘图模型的基础版本筛选候选项。目录只提供系列信息时按系列筛选。
@@ -39,7 +39,7 @@ API 地址默认是 `https://api-inference.modelscope.cn/`。首次安装可以�
 
 ### 让 AI 出图
 
-在对话中描述想画的内容，例如「画一只坐在窗边的橘猫，用竖版构图和柔和的晨光」。AI 可以调用 `llm_modelscope_generate_image` 并按需调整参数。工具由 AstrBot 原生后台机制执行，任务完成后的图片发送或失败通知由框架唤醒 AI 处理；`/stop`、`/reset` 的取消行为由框架管理。
+在对话中描述想画的内容，例如「画两张坐在窗边的橘猫，用竖版构图和柔和的晨光」。默认接口是魔搭时，AI 使用 `llm_modelscope_generate_image`。默认接口是自定义 API 时，AI 使用 `llm_api_generate_image`，可传宽高比和接口支持的画质。两种工具都接受 `count`，不填写时生成 1 张，单次上限默认为 2 张，可在配置里设为 1 到 10 张。工具在 AstrBot 后台逐张生成，部分失败时返回已生成图片。`/stop`、`/reset` 的取消行为由框架管理。
 
 出图成功后，工具同时返回文字结果、图片链接和图片画面。当前对话模型需支持图片输入，并在 AstrBot 中启用图片能力，才能查看画面；图片下载失败时会保留成功结果和链接，并告知 AI 本次未附加画面。
 
@@ -61,7 +61,11 @@ API 地址默认是 `https://api-inference.modelscope.cn/`。首次安装可以�
 
 ### 在工作台出图
 
-打开「专业生图」，填写提示词，按需选择尺寸、参数和 LoRA，然后点击「开始生图」。也可以在提示词输入框按 `Ctrl+Enter` 或 `⌘+Enter` 提交。
+「魔搭生图」使用魔搭模型和 LoRA 白名单。「API 生图」可选择任一已保存的 API 接口，分别保存草稿与最近结果。Images 和 Responses 支持像素尺寸、宽高比和画质。显式填写像素尺寸时尺寸优先，宽高比会转换为模型支持的尺寸。Gemini 支持宽高比及模型可用的分辨率档位。Chat Completions 的绘图参数由网关及模型决定。两页单次生成一张，并写入统一的图片历史。
+
+在「API 生图」切换到「参考图生图」或「修改图片」，可上传 PNG、JPEG、WebP，从图片历史选图，也可点击生成结果旁的「继续编辑」。每次最多 4 张，每张不超过 20 MiB。请使用支持图片输入和输出的网关与模型。使用 API 绘图工具的聊天里，可发送图片或引用含图消息，也可要求 AI 修改当前会话里刚生成的图片。
+
+打开「魔搭生图」，填写提示词，按需选择尺寸、参数和 LoRA，然后点击「开始生图」。也可以在提示词输入框按 `Ctrl+Enter` 或 `⌘+Enter` 提交。
 
 工作台按 AstrBot 仪表盘账号保存草稿、任务状态和最近一次成功生成的图片。切换页面时出图任务继续运行，返回时会恢复这些内容。状态保存在插件运行期间，重启 AstrBot 或重载插件会清空。需要长期保存的图片可点击「下载图片」。
 
@@ -87,7 +91,7 @@ API 地址默认是 `https://api-inference.modelscope.cn/`。首次安装可以�
 | `model_preset` | 当前模型的推荐参数与给 AI 的说明 |
 | `default_negative_prompt` | 推荐参数中未设置负向提示词时采用的默认值 |
 | `show_params` | 控制 AI 后台出图时是否在对话中附上实际参数 |
-| `timeout_seconds` | 单次出图的超时时间 |
+| `timeout_seconds` | 默认出图超时。每套 API 接口可单独配置，API 生图页可覆盖本次请求的超时 |
 
 内置推荐值为 **8 步、CFG 1**。可在「模型推荐参数」中填写 JSON，为当前模型设置不同的默认值。换模型后可按该模型支持的范围调整配置。
 
@@ -107,7 +111,7 @@ API 地址默认是 `https://api-inference.modelscope.cn/`。首次安装可以�
 
 页面资源位于 `views/image/`，由 `metadata.yaml` 声明为独立插件页面（`plugin_page`）。AstrBot 自动注入 `window.AstrBotPluginView`，页面等待 `bridge.ready()` 后再通过 Bridge 调用公开 Web API，无需自行加载 SDK。
 
-LLM 工具统一命名为 `llm_modelscope_generate_image`，使用公开的 `FunctionTool` 与 `context.add_llm_tools()` 注册。保存配置或 LoRA 白名单后会重建插件持有的工具描述和参数；不访问 AstrBot 内部注册表或任务管理器。LoRA 数据目录保持为 `data/plugin_data/astrbot_plugin_modelscope_image/loras.json`。
+插件使用 AstrBot 的 `FunctionTool` 注册两个绘图工具，每次请求按默认接口保留对应的工具。两套工具定义固定，具体模型和批量上限在运行时读取。AI 可以用魔搭工具的 `options_only` 参数查询当前推荐参数和 LoRA 白名单。LoRA 数据位于 `data/plugin_data/astrbot_plugin_modelscope_image/loras.json`。
 
 ## 许可证
 

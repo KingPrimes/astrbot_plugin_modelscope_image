@@ -33,8 +33,29 @@
   let defaultProvider = 'modelscope';
   let providerProtocols = {};
   let providerLimit = 8;
-  let activeProtocol = 'modelscope';
-  let activeProvider = null;
+  let apiProviders = [];
+  let defaultTimeoutSeconds = 280;
+  let apiWorkbenchReady = false;
+  let apiRestoring = false;
+  let apiRevision = 0;
+  let apiResultId = null;
+  let apiPoll = null;
+  let apiRunning = false;
+  let apiSubmitting = false;
+  let apiFetching = false;
+  let apiStatusRequest = 0;
+  let apiResultSummary = '';
+  let apiResultReference = null;
+  let apiReferences = [];
+  let referenceLimit = 4;
+  let referenceMaxBytes = 20 * 1024 * 1024;
+  const ratios = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9'];
+  const qualityLabels = { auto: '自动', low: '低', medium: '中', high: '高' };
+  const apiDraftFields = {
+    provider_id: 'api_provider', prompt: 'api_prompt', size: 'api_size',
+    aspect: 'api_aspect', quality: 'api_quality', timeout_seconds: 'api_timeout',
+    operation: 'api_operation',
+  };
 
   let sizePresets = [];
 
@@ -51,6 +72,7 @@
     });
     try { localStorage.setItem(TAB_STORAGE_KEY, name); } catch (_) {}
     if (name === 'history' && bridgeReady) loadHistory(historyPage);
+    if (name === 'api' && bridgeReady) restoreApiWorkbench();
   }
 
   function unwrap(resp) {
@@ -146,8 +168,12 @@
       ['协议', params.protocol],
       ['模型', params.model],
       ['绘图工具模型', params.image_model],
+      ['生成方式', { edit: '修改图片', reference: '参考图生图' }[params.operation]],
+      ['参考图张数', params.reference_count],
       ['尺寸', params.size],
       ['请求尺寸或比例', params.requested_size],
+      ['请求宽高比', params.requested_aspect],
+      ['画质', qualityLabels[params.quality] || params.quality],
       ['采样步数', params.steps],
       ['引导系数（CFG）', params.guidance],
       ['随机种子', params.seed],
@@ -170,6 +196,16 @@
     const extension = data.mime === 'image/jpeg' ? 'jpg' : data.mime === 'image/webp' ? 'webp' : 'png';
     download.href = source;
     download.download = 'modelscope-' + data.id + '.' + extension;
+    $('history_reference').onclick = () => {
+      if (!addApiReference({ type: 'history', id: data.id, preview: source, name: '历史图片' })) {
+        historyStatus('history_detail_status', '参考图已达上限，请在 API 生图页移除一张后再试。', 'err');
+        return;
+      }
+      if ($('api_operation').value === 'generate') $('api_operation').value = 'reference';
+      $('history_dialog').close();
+      showTab('api');
+      syncApiFields();
+    };
     $('history_detail').hidden = false;
   }
 
@@ -489,16 +525,22 @@
           protocol.appendChild(option);
         }
         const size = fields.querySelector('[data-field="size"]');
+        addApiOptions(fields);
         const syncFields = () => {
-          fields.querySelector('[data-size-field]').hidden = profile.protocol === 'chat_completions';
+          const chat = profile.protocol === 'chat_completions';
+          const gemini = profile.protocol === 'gemini';
+          fields.querySelector('[data-size-field]').hidden = chat;
+          fields.querySelector('[data-aspect-field]').hidden = chat;
+          fields.querySelector('[data-quality-field]').hidden = chat || gemini;
           fields.querySelector('[data-image-model]').hidden = profile.protocol !== 'responses';
-          fields.querySelector('[data-size-label]').textContent = profile.protocol === 'gemini' ? '默认比例（可选）' : '默认尺寸（可选）';
-          size.placeholder = profile.protocol === 'gemini' ? '1:1 / 16:9' : '1024x1024 / auto';
+          fields.querySelector('[data-size-label]').textContent = '默认尺寸（可选）';
+          size.placeholder = gemini ? '1K / 2K / 4K' : '1024x1024 / auto';
         };
         for (const input of fields.querySelectorAll('[data-field]')) {
           const key = input.dataset.field;
           input.value = profile[key] || '';
           if (key === 'api_key') input.placeholder = profile.saved ? '已配置，留空不改' : '请输入 API Key';
+          if (key === 'timeout_seconds') input.placeholder = String(defaultTimeoutSeconds);
           input.addEventListener('input', () => {
             const previous = profile[key];
             profile[key] = input.value;
@@ -510,6 +552,9 @@
               }
               profile.size = '';
               size.value = '';
+              profile.aspect = profile.quality = '';
+              fields.querySelector('[data-field="aspect"]').value = '';
+              fields.querySelector('[data-field="quality"]').value = '';
               syncFields();
             }
             if (['api_url', 'api_key', 'protocol', 'models_path'].includes(key)) resetModels();
@@ -544,23 +589,14 @@
     renderProviders();
   }
 
-  function syncActiveProvider(effective) {
-    const previous = activeProvider;
-    activeProvider = effective.provider || null;
-    activeProtocol = activeProvider?.protocol || 'modelscope';
-    const isModelscope = activeProtocol === 'modelscope';
-    for (const field of document.querySelectorAll('[data-modelscope-option]')) field.hidden = !isModelscope;
-    $('draw_options').hidden = activeProtocol === 'chat_completions';
-    $('draw_size_label').textContent = activeProtocol === 'gemini' ? '图片比例' : '生成图片尺寸';
-    if (previous && activeProvider && previous.id !== activeProvider.id) $('size').value = '';
-    if (activeProvider) $('test_model').textContent = activeProvider.name + ' · ' + activeProvider.model;
-    if (!isModelscope) {
-      const ratios = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9'];
-      const sizes = activeProtocol === 'gemini' ? ratios : ['auto', '1024x1024', '1024x1536', '1536x1024'];
-      sizePresets = sizes.map((value) => ({ value, label: value }));
-      $('size').placeholder = activeProvider.size || (activeProtocol === 'gemini' ? '自动比例' : '自动尺寸');
-      $('size_hint').textContent = '留空使用接口默认值';
-    }
+  function addApiOptions(root) {
+    root.querySelector('[data-aspect-options]').replaceChildren(
+      new Option('使用接口默认值', ''), ...ratios.map((ratio) => new Option(ratio, ratio)),
+    );
+    root.querySelector('[data-quality-options]').replaceChildren(
+      new Option('使用接口默认值', ''),
+      ...Object.entries(qualityLabels).map(([value, label]) => new Option(label, value)),
+    );
   }
 
   async function loadConfig() {
@@ -577,10 +613,19 @@
       $('c_size_range').value = c.size_range || '';
       $('c_guidance_range').value = c.guidance_range || '';
       $('c_timeout').value = c.timeout_seconds ?? 280;
+      defaultTimeoutSeconds = c.timeout_seconds ?? 280;
+      $('c_image_limit').value = c.max_images_per_call ?? 2;
+      $('c_image_limit').max = c.max_images_limit ?? 10;
+      referenceLimit = c.reference_image_limit ?? 4;
+      referenceMaxBytes = c.reference_image_max_bytes ?? 20 * 1024 * 1024;
+      $('api_reference_limit').textContent =
+        `最多 ${referenceLimit} 张，每张不超过 ${referenceMaxBytes / 1024 / 1024} MiB。`;
       $('c_show_params').checked = !!c.show_params;
       $('c_preset').value = c.model_preset || '';
       $('c_negative').value = c.default_negative_prompt || '';
       if (Array.isArray(c.provider_profiles)) {
+        apiProviders = c.provider_profiles;
+        syncApiProviders(c.default_provider);
         providerProtocols = c.provider_protocols || {};
         providerLimit = c.provider_limit || 8;
         providerRows = c.provider_profiles.map((profile) => ({ ...profile, saved: true, api_key: '' }));
@@ -618,7 +663,6 @@
       $('steps').placeholder = eff.preset_steps ?? 8;
       $('guidance').placeholder = eff.preset_guidance ?? 1;
       $('negative').placeholder = eff.negative_prompt || '留空使用配置中的默认负向提示词';
-      syncActiveProvider(eff);
       renderSizeChips();
       syncParameterSliders();
     } catch (e) {
@@ -641,6 +685,7 @@
         model_preset: $('c_preset').value,
         default_negative_prompt: $('c_negative').value.trim(),
         timeout_seconds: Number($('c_timeout').value),
+        max_images_per_call: Number($('c_image_limit').value),
         show_params: $('c_show_params').checked,
       };
       const key = $('c_api_key').value.trim();
@@ -670,7 +715,7 @@
   function setCurrentModel(model) {
     currentModel = model;
     $('lora_model').textContent = model || '（未知）';
-    $('test_model').textContent = activeProvider ? activeProvider.name + ' · ' + activeProvider.model : model || '（未知）';
+    $('test_model').textContent = model || '（未知）';
   }
 
   function setLoraEntries(entries) {
@@ -709,7 +754,7 @@
   function renderLoras() {
     const box = $('lora_list');
     if (!loraEntries.length) {
-      box.innerHTML = '<div class="hint-inline">白名单为空。AI 将完全看不到 LoRA 参数，等价于不使用。</div>';
+      box.innerHTML = '<div class="hint-inline">白名单为空，当前没有可用的 LoRA。</div>';
       return;
     }
     box.innerHTML = loraEntries.map((e) => `
@@ -782,7 +827,7 @@
     try {
       const d = unwrap(await bridge.apiPost('page/loras', { entries: loraEntries }));
       setLoraEntries(d.entries);
-      setLoraMeta('已保存 ' + loraEntries.length + ' 条，AI 绘图工具描述已同步刷新', 'ok');
+      setLoraMeta('已保存 ' + loraEntries.length + ' 条', 'ok');
     } catch (e) {
       setLoraMeta('保存失败：' + e.message, 'err');
     }
@@ -828,7 +873,7 @@
     setLoraMeta('已加入列表，记得点「保存」', '');
   }
 
-  // ── 专业生图 ─────────────────────────────────────────
+  // ── 魔搭生图 ─────────────────────────────────────────
   function updatePromptCounts() {
     for (const id of ['prompt', 'negative']) {
       const input = $(id);
@@ -962,7 +1007,7 @@
     setMeta('meta', '正在提交出图任务…', 'busy');
     const revision = nextDraftRevision();
     try {
-      const data = unwrap(await bridge.apiPost('page/workbench', { draft, revision, generate: true }));
+      const data = unwrap(await bridge.apiPost('page/workbench', { draft, revision, workspace: 'modelscope', generate: true }));
       $('draft_status').textContent = '';
       renderWorkbenchState(data);
       if (data.job?.status === 'succeeded') await refreshWorkbench();
@@ -1007,6 +1052,275 @@
     });
   }
 
+  function syncApiProviders(preferred) {
+    const select = $('api_provider');
+    const before = select.value;
+    select.replaceChildren(
+      ...apiProviders.map((profile) => new Option(profile.name, profile.id)),
+    );
+    select.value = [before, preferred, apiProviders[0]?.id]
+      .find((id) => apiProviders.some((profile) => profile.id === id)) || '';
+    if (!apiProviders.length) select.add(new Option('请先在配置中添加 API 接口', ''));
+    syncApiFields();
+  }
+
+  function syncApiFields() {
+    const provider = apiProviders.find((profile) => profile.id === $('api_provider').value);
+    const gemini = provider?.protocol === 'gemini';
+    const chat = provider?.protocol === 'chat_completions';
+    $('api_model').textContent = provider?.model || '';
+    $('api_fields').disabled = !apiWorkbenchReady || !provider;
+    $('api_go').disabled = !apiWorkbenchReady || !provider || apiRunning;
+    $('api_force_fetch').disabled = !apiWorkbenchReady || apiSubmitting || apiFetching;
+    $('api_size_field').hidden = !provider || chat;
+    $('api_aspect_field').hidden = !provider || chat;
+    $('api_quality_field').hidden = !provider || chat || gemini;
+    $('api_size').placeholder = provider?.size || '使用接口默认值';
+    $('api_timeout').placeholder = String(provider?.timeout_seconds ?? defaultTimeoutSeconds);
+    const useReferences = $('api_operation').value !== 'generate';
+    $('api_reference_fields').hidden = !useReferences;
+    $('api_go').textContent = apiRunning ? '生成中…' : $('api_operation').value === 'edit' ? '修改图片' : '开始生图';
+    $('api_edit_result').disabled = !provider || apiRunning;
+    const sizes = gemini ? ['1K', '2K', '4K'] : ['auto', '1024x1024', '1024x1536', '1536x1024'];
+    $('api_sizes').replaceChildren(...sizes.map((size) => new Option(size, size)));
+    $('api_options_hint').textContent = !provider || chat ? '' : gemini
+      ? '尺寸档位和宽高比取决于所选 Gemini 模型。'
+      : '填写尺寸时优先使用该尺寸。只选宽高比时按模型支持的尺寸生成。';
+  }
+
+  function removeApiReference(item) {
+    if (item.file) URL.revokeObjectURL(item.preview);
+    apiReferences = apiReferences.filter((reference) => reference !== item);
+    renderApiReferences();
+  }
+
+  function addApiReference(reference) {
+    if (reference.id && apiReferences.some((item) => item.id === reference.id)) return true;
+    if (apiReferences.length >= referenceLimit) return false;
+    apiReferences.push(reference);
+    renderApiReferences();
+    return true;
+  }
+
+  function renderApiReferences() {
+    $('api_references').replaceChildren(...apiReferences.map((item) => {
+      const row = document.createElement('li');
+      const thumbnail = document.createElement('img');
+      thumbnail.src = item.preview;
+      thumbnail.alt = '';
+      const label = document.createElement('span');
+      label.textContent = item.name;
+      label.title = item.name;
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'ghost';
+      remove.textContent = '移除';
+      remove.setAttribute('aria-label', '移除 ' + item.name);
+      remove.addEventListener('click', () => removeApiReference(item));
+      row.append(thumbnail, label, remove);
+      return row;
+    }));
+  }
+
+  function loadApiReferenceFiles() {
+    const input = $('api_reference_upload');
+    const files = [...input.files];
+    input.value = '';
+    setMeta('api_reference_status', '', '');
+    if (files.length + apiReferences.length > referenceLimit) {
+      setMeta('api_reference_status', `最多使用 ${referenceLimit} 张参考图。`, 'err');
+      return;
+    }
+    for (const file of files) {
+      if (file.size > referenceMaxBytes || !['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+        setMeta('api_reference_status', '请上传大小符合要求的 PNG、JPEG 或 WebP 图片。', 'err');
+        return;
+      }
+    }
+    for (const file of files) addApiReference({ type: 'upload', file, name: file.name, preview: URL.createObjectURL(file) });
+  }
+
+  function readApiReference(item) {
+    if (item.type === 'history') return { type: 'history', id: item.id };
+    if (!item.file) return { type: 'upload', data: item.data };
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve({ type: 'upload', data: reader.result.split(',')[1] });
+      reader.onerror = () => reject(new Error('读取参考图失败，请重新选择文件。'));
+      reader.readAsDataURL(item.file);
+    });
+  }
+
+  async function saveApiWorkbench(generate = false) {
+    if (!apiWorkbenchReady || (generate && (apiRunning || !$('api_provider').value))) return;
+    const draft = Object.fromEntries(Object.entries(apiDraftFields).map(([key, id]) => [key, $(id).value]));
+    if (generate && !draft.prompt.trim()) return;
+    const references = draft.operation === 'generate' ? [] : [...apiReferences];
+    if (generate && draft.operation !== 'generate' && !references.length) {
+      setMeta('api_reference_status', '请添加至少一张参考图。', 'err');
+      return;
+    }
+    apiRevision = Math.max(apiRevision + 1, Date.now() * 1000);
+    if (generate) {
+      clearTimeout(apiPoll);
+      apiStatusRequest += 1;
+      apiFetching = false;
+      apiSubmitting = true;
+      apiRunning = true;
+      syncApiFields();
+      setMeta('api_status', '正在提交出图任务…', 'busy');
+    }
+    try {
+      const data = unwrap(await bridge.apiPost('page/workbench', {
+        workspace: 'api', revision: apiRevision, draft, generate,
+        ...(generate && references.length ? { references: await Promise.all(references.map(readApiReference)) } : {}),
+      }));
+      setMeta('api_draft_status', '', '');
+      if (generate) {
+        apiSubmitting = false;
+        renderApiWorkbench(data);
+      }
+    } catch (error) {
+      if (generate) {
+        apiSubmitting = false;
+        setMeta('api_status', error.message || 'API 出图提交失败。', 'err');
+        // 请求可能已到达服务器，先恢复任务状态，避免重复提交。
+        await refreshApiWorkbench();
+      } else {
+        setMeta('api_draft_status', '草稿保存失败，可继续编辑重试。', 'err');
+      }
+    }
+  }
+
+  function renderApiWorkbench(data, forced = false) {
+    if (data.result && (forced || apiResultId !== data.result.id)) {
+      const result = data.result;
+      apiResultId = result.id;
+      const mime = result.mime || 'image/png';
+      const source = 'data:' + mime + ';base64,' + result.image_b64;
+      $('api_preview').src = source;
+      apiResultReference = result.archive_id
+        ? { type: 'history', id: result.archive_id, preview: source, name: '当前生成结果' }
+        : { type: 'upload', data: result.image_b64, preview: source, name: '当前生成结果' };
+      $('api_edit_result').hidden = false;
+      $('api_preview').classList.remove('hidden');
+      $('api_empty').hidden = true;
+      const download = $('api_download');
+      download.href = source;
+      const extension = { 'image/jpeg': 'jpg', 'image/webp': 'webp' }[mime] || 'png';
+      download.download = 'api-image-' + result.id + '.' + extension;
+      download.classList.remove('hidden');
+      const params = result.params || {};
+      $('api_params').textContent = [
+        [params.provider, params.model].filter(Boolean).join(' · '),
+        [params.size, params.requested_aspect, qualityLabels[params.quality]].filter(Boolean).join(' · '),
+      ].filter(Boolean).join('\n');
+      $('api_params').classList.remove('hidden');
+      apiResultSummary = '完成 · ' + (result.bytes / 1024).toFixed(0) + ' KB · '
+        + (result.elapsed_ms / 1000).toFixed(1) + ' 秒';
+    }
+    clearTimeout(apiPoll);
+    apiRunning = data.job?.status === 'running';
+    syncApiFields();
+    if (apiRunning) {
+      const seconds = Math.max(0, Math.floor(Date.now() / 1000 - data.job.started_at));
+      const status = forced ? '已重新查询，接口仍未返回图片' : '等待 API 返回图片';
+      setMeta('api_status', status + ' · 已等待 ' + seconds + ' 秒', 'busy');
+      apiPoll = setTimeout(refreshApiWorkbench, 1500);
+    } else if (data.job?.status === 'failed') {
+      setMeta('api_status', '出图失败：' + data.job.message, 'err');
+    } else if (data.job?.status === 'succeeded') {
+      setMeta('api_status', apiResultSummary, 'ok');
+    } else if (forced) {
+      setMeta('api_status', '当前没有可获取的出图任务。', '');
+    }
+  }
+
+  async function refreshApiWorkbench(forced = false) {
+    clearTimeout(apiPoll);
+    const sequence = ++apiStatusRequest;
+    if (forced) {
+      apiFetching = true;
+      $('api_force_fetch').disabled = true;
+      setMeta('api_status', '正在获取当前任务的结果…', 'busy');
+    }
+    try {
+      const query = forced ? { workspace: 'api', refresh: Date.now() } : { workspace: 'api', result_id: apiResultId };
+      const data = unwrap(await bridge.apiGet('page/workbench', query));
+      if (sequence === apiStatusRequest) renderApiWorkbench(data, forced);
+    } catch (error) {
+      if (sequence !== apiStatusRequest) return;
+      if (apiRunning) {
+        setMeta('api_status', '暂时无法读取出图进度，正在重试…', 'busy');
+        apiPoll = setTimeout(refreshApiWorkbench, 3000);
+      } else {
+        setMeta('api_status', error.message || '获取图片失败，请重试。', 'err');
+      }
+    } finally {
+      if (forced && sequence === apiStatusRequest) {
+        apiFetching = false;
+        $('api_force_fetch').disabled = !apiWorkbenchReady || apiSubmitting;
+      }
+    }
+  }
+
+  async function restoreApiWorkbench() {
+    if (apiWorkbenchReady || apiRestoring) return;
+    apiRestoring = true;
+    try {
+      addApiOptions($('api_form'));
+      const data = unwrap(await bridge.apiGet('page/workbench', { workspace: 'api' }));
+      apiRevision = data.revision || 0;
+      for (const [key, id] of Object.entries(apiDraftFields)) {
+        const value = data.draft?.[key];
+        if (typeof value !== 'string') continue;
+        if (key === 'operation') {
+          if (!apiReferences.length && ['generate', 'reference', 'edit'].includes(value)) $(id).value = value;
+        } else if (key !== 'provider_id' || apiProviders.some((profile) => profile.id === value)) {
+          $(id).value = value;
+        }
+      }
+      apiWorkbenchReady = true;
+      renderApiWorkbench(data);
+    } catch (error) {
+      apiWorkbenchReady = false;
+      setMeta('api_status', '恢复 API 工作台失败：' + error.message, 'err');
+    } finally {
+      apiRestoring = false;
+    }
+  }
+
+  function bindApiWorkbench() {
+    for (const [key, id] of Object.entries(apiDraftFields)) {
+      $(id).addEventListener('input', () => {
+        if (key === 'provider_id') {
+          $('api_size').value = $('api_aspect').value = $('api_quality').value = '';
+          $('api_timeout').value = '';
+          syncApiFields();
+        }
+        if (key === 'operation') syncApiFields();
+        saveApiWorkbench();
+      });
+    }
+    $('api_form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      saveApiWorkbench(true);
+    });
+    $('api_reference_upload').addEventListener('change', loadApiReferenceFiles);
+    $('api_force_fetch').addEventListener('click', () => refreshApiWorkbench(true));
+    $('api_choose_history').addEventListener('click', () => showTab('history'));
+    $('api_edit_result').addEventListener('click', () => {
+      if (!apiResultReference) return;
+      for (const item of apiReferences) if (item.file) URL.revokeObjectURL(item.preview);
+      apiReferences = [apiResultReference];
+      renderApiReferences();
+      $('api_operation').value = 'edit';
+      syncApiFields();
+      $('api_prompt').focus();
+      saveApiWorkbench();
+    });
+  }
+
   // ── 启动 ────────────────────────────────────────────
   function waitBridge(timeoutMs) {
     const pick = () => window.AstrBotPluginView || null;
@@ -1046,6 +1360,7 @@
       if ($('history_dialog').open) return;
       $('history_image').removeAttribute('src');
       $('history_download').removeAttribute('href');
+      $('history_reference').onclick = null;
     });
     $('model_open').addEventListener('click', () => openModelPicker(false));
     $('lora_search').addEventListener('click', () => openModelPicker(true));
@@ -1080,6 +1395,7 @@
       $('model_picker').close();
     });
     bindWorkbenchFields();
+    bindApiWorkbench();
     $('lora_save').addEventListener('click', saveLoras);
     $('lora_add').addEventListener('click', addLora);
 
@@ -1099,6 +1415,7 @@
     bridgeReady = true;
     if (activeTab === 'history') loadHistory(historyPage);
     await Promise.all([loadConfig(), loadLoras()]);
+    if (activeTab === 'api') await restoreApiWorkbench();
     $('model_open').disabled = false;
     $('lora_search').disabled = false;
     await restoreWorkbench();

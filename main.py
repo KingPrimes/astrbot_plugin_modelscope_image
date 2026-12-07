@@ -6,13 +6,14 @@ import asyncio
 import json
 import random
 import time
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
 from astrbot.api import FunctionTool, ToolExecResult, logger
 from astrbot.api.agents import AstrAgentContext, ContextWrapper
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
-from astrbot.api.message_components import Image, Plain
+from astrbot.api.message_components import Image, Plain, Reply
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star
 from astrbot.api.util import get_astrbot_data_path
@@ -23,11 +24,14 @@ from .core import tool_schema
 from .core.cmd_parser import COMMAND_NAME, parse_command
 from .core.constants import (
     DEFAULT_GUIDANCE,
+    DEFAULT_IMAGES_PER_CALL_LIMIT,
     DEFAULT_STEPS,
     GENERATE_MAX_ATTEMPTS,
     GUID_MAX,
     GUID_MIN,
     LORA_MAX_PER_CALL,
+    MAX_IMAGES_PER_CALL,
+    MAX_REFERENCE_IMAGES,
     MODEL_ID_RE,
     NEGATIVE_PROMPT_MAX_LEN,
     PROMPT_MAX_LEN,
@@ -40,7 +44,13 @@ from .core.constants import (
     STEP_MIN,
 )
 from .core.image_history import ImageHistory
-from .core.image_result import download_image, download_image_content, make_image_content
+from .core.image_result import (
+    ReferenceImage,
+    download_image,
+    download_image_content,
+    make_image_content,
+    validate_reference_image,
+)
 from .core.lora_store import (
     classify_lora_request,
     load_lora_store,
@@ -61,6 +71,7 @@ from .core.param_utils import (
 from .core.provider_client import generate_with_provider
 from .core.providers import (
     DEFAULT_MODELSCOPE_URL,
+    IMAGE_QUALITIES,
     LEGACY_PROVIDER,
     ImageProvider,
     modelscope_position,
@@ -85,6 +96,12 @@ class ModelScopeGenerateImageTool(FunctionTool[AstrAgentContext]):
     plugin: Any = None
 
     async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> ToolExecResult:
+        active = self.plugin.active_tool
+        if self.name != active.name:
+            return json.dumps({
+                "ok": False, "reason": "inactive_image_tool",
+                "instruction": f"Use the currently enabled image tool {active.name}.",
+            })
         return await self.plugin.llm_modelscope_generate_image(context.context.event, **kwargs)
 
 
@@ -96,16 +113,22 @@ class ModelScopeImagePlugin(Star):
         self._update_legacy_defaults(config)
         self._load_config(config)
         self.image_history = ImageHistory(self._lora_store_path().parent / "image_history")
+        self._recent_images: OrderedDict[tuple[str, str, str], str] = OrderedDict()
 
+        description, parameters = tool_schema.build_image_tool_schema()
         self._image_tool = ModelScopeGenerateImageTool(
             name=tool_schema.IMAGE_TOOL_NAME,
-            description="Generate an image with the configured image model.",
-            parameters={"type": "object", "properties": {}},
+            description=description,
+            parameters=parameters,
             plugin=self,
             is_background_task=True,
         )
-        self._refresh_tool_schema()
-        context.add_llm_tools(self._image_tool)
+        description, parameters = tool_schema.build_api_tool_schema()
+        self._api_image_tool = ModelScopeGenerateImageTool(
+            name=tool_schema.API_IMAGE_TOOL_NAME,
+            description=description, parameters=parameters, plugin=self, is_background_task=True,
+        )
+        context.add_llm_tools(self._image_tool, self._api_image_tool)
 
         # 插件页面（配置 + 试画）的 API。注册失败不能拖累出图
         self._web_api: ImageWebApi | None = None
@@ -164,6 +187,9 @@ class ModelScopeImagePlugin(Star):
             config.get("api_url") or DEFAULT_MODELSCOPE_URL
         ).rstrip("/") + "/"
         self.show_params = bool(config.get("show_params", True))
+        self.max_images_per_call = int(clamp_or_default(
+            config.get("max_images_per_call"), 1, MAX_IMAGES_PER_CALL, DEFAULT_IMAGES_PER_CALL_LIMIT,
+        ))
 
         # 单次出图的时间预算（秒）。工具由框架在后台执行，不占用
         # agent_runner.config.misc.tool_call_timeout 的计时窗口，所以这里不必再
@@ -227,11 +253,6 @@ class ModelScopeImagePlugin(Star):
         )
 
     # ================================================================ 工具描述
-    def _refresh_tool_schema(self) -> None:
-        self._image_tool.description, self._image_tool.parameters = (
-            tool_schema.build_image_tool_schema(self, self._usable_loras())
-        )
-
     def provider_order(self) -> tuple[ImageProvider, ...]:
         legacy = ImageProvider(LEGACY_PROVIDER, "魔搭社区", LEGACY_PROVIDER, self.api_url,
                                self.model, self.api_key, self.p_size)
@@ -244,6 +265,10 @@ class ModelScopeImagePlugin(Star):
         order = self.provider_order()
         return next((item for item in order if item.api_key), order[0])
 
+    @property
+    def active_tool(self) -> FunctionTool:
+        return self._image_tool if self.active_provider.protocol == LEGACY_PROVIDER else self._api_image_tool
+
     @filter.on_llm_request()
     async def prepare_image_tool(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         """同步本次请求中的公开工具字段，保留宿主的权限检查对象。
@@ -253,11 +278,15 @@ class ModelScopeImagePlugin(Star):
         """
         if req.func_tool is None:
             return
-        tool = req.func_tool.get_tool(tool_schema.IMAGE_TOOL_NAME)
+        active = self.active_tool
+        for name in (tool_schema.IMAGE_TOOL_NAME, tool_schema.API_IMAGE_TOOL_NAME):
+            if name != active.name:
+                req.func_tool.remove_tool(name)
+        tool = req.func_tool.get_tool(active.name)
         if tool is not None:
             tool.is_background_task = True
-            tool.description = self._image_tool.description
-            tool.parameters = self._image_tool.parameters
+            tool.description = active.description
+            tool.parameters = active.parameters
 
     # ================================================================== 归一化
     def _parse_aspect(self, raw: Any) -> str:
@@ -282,13 +311,67 @@ class ModelScopeImagePlugin(Star):
 
     async def save_image_history(
         self, image_data: bytes | str, mime: str, source: str, prompt: str, params: dict,
-    ) -> None:
+    ) -> str | None:
         try:
-            await asyncio.to_thread(
+            return await asyncio.to_thread(
                 self.image_history.save, image_data, mime, source, prompt.strip(), params,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("保存出图历史失败（%s）：%s", source, exc)
+            return None
+
+    async def _reference_session(self, event: AstrMessageEvent) -> tuple[str, str, str] | None:
+        origin = getattr(event, "unified_msg_origin", "")
+        sender = getattr(event, "get_sender_id", None)
+        if not origin or sender is None or not (sender_id := sender()):
+            return None
+        manager = getattr(self.context, "conversation_manager", None)
+        if manager is None:
+            return None
+        try:
+            conversation = await manager.get_curr_conversation_id(origin)
+        except Exception:  # noqa: BLE001
+            logger.debug("无法读取参考图所属会话", exc_info=True)
+            return None
+        return (origin, sender_id, conversation) if conversation else None
+
+    def _remember_reference(self, session: tuple[str, str, str] | None, archive_id: str | None) -> None:
+        if session and archive_id:
+            self._recent_images[session] = archive_id
+            self._recent_images.move_to_end(session)
+            if len(self._recent_images) > 128:
+                self._recent_images.popitem(last=False)
+
+    async def _chat_references(
+        self, event: AstrMessageEvent, source: str, session: tuple[str, str, str] | None,
+    ) -> tuple[ReferenceImage, ...]:
+        if source not in ("auto", "current", "reply", "latest"):
+            raise ValueError("参考图来源无效。")
+        messages = event.get_messages() if source != "latest" and hasattr(event, "get_messages") else []
+        candidates = [item for item in messages if isinstance(item, Image)] if source in ("auto", "current") else []
+        if source in ("auto", "reply"):
+            candidates.extend(
+                image for part in messages if isinstance(part, Reply)
+                for image in (part.chain or ()) if isinstance(image, Image)
+            )
+        if len(candidates) > MAX_REFERENCE_IMAGES:
+            raise ValueError(f"最多使用 {MAX_REFERENCE_IMAGES} 张参考图，请减少图片后重试。")
+        if candidates:
+            references = []
+            for image in candidates:
+                try:
+                    encoded = await image.convert_to_base64()
+                except Exception as exc:  # noqa: BLE001
+                    raise ValueError("无法读取聊天中的参考图，请重新发送图片。") from exc
+                references.append(await asyncio.to_thread(validate_reference_image, encoded))
+            return tuple(references)
+        if source in ("auto", "latest") and session and (archive_id := self._recent_images.get(session)):
+            try:
+                raw = await asyncio.to_thread(self.image_history.read_original, archive_id)
+            except OSError as exc:
+                raise ValueError("上一张生成的图片已无法读取，请重新发送图片。") from exc
+            return (await asyncio.to_thread(validate_reference_image, raw),)
+        raise ValueError("找不到参考图，请发送图片或引用包含图片的消息。")
 
     # ==================================================================== 出图
     async def _generate(
@@ -301,6 +384,11 @@ class ModelScopeImagePlugin(Star):
         negative_prompt: str = "",
         lora_names: str = "",
         aspect: str = "",
+        quality: str = "",
+        provider_id: str = "",
+        api_timeout_seconds: int | None = None,
+        reference_images: tuple[ReferenceImage, ...] = (),
+        operation: str = "generate",
     ) -> tuple[str | tuple[bytes, str], dict]:
         """使用默认接口出图，接口故障时按配置顺序尝试备用接口。"""
         prompt = (prompt or "").strip()
@@ -310,11 +398,25 @@ class ModelScopeImagePlugin(Star):
             raise ValueError(
                 f"提示词长度 {len(prompt)} 字符，超过接口上限 {PROMPT_MAX_LEN}，请精简后再试"
             )
-        providers = [item for item in self.provider_order() if item.api_key]
+        if operation not in ("generate", "reference", "edit") or bool(reference_images) != (operation != "generate"):
+            raise ValueError("参考图生图或修改图片需要至少一张参考图。")
+        order = self.provider_order()
+        if provider_id:
+            selected = next((item for item in order if item.id == provider_id), None)
+            if selected is None:
+                raise ValueError("所选绘图接口已被移除，请重新选择。")
+            order = (selected,)
+        providers = [item for item in order if item.api_key]
         if not providers:
             raise ValueError(_MISSING_API_KEY)
+        if reference_images:
+            providers = [item for item in providers if item.protocol != LEGACY_PROVIDER]
+            if not providers:
+                raise ValueError("请配置支持图片输入的 API 绘图接口。")
+        if quality and quality not in IMAGE_QUALITIES:
+            raise ValueError("画质必须是 auto、low、medium 或 high。")
         failures = []
-        timeout_seconds = self.timeout_seconds
+        default_timeout = self.timeout_seconds
         fallback_aspect = aspect
         if not fallback_aspect and size and size.casefold() != "auto":
             fallback_aspect = size
@@ -334,10 +436,15 @@ class ModelScopeImagePlugin(Star):
                         except (ValueError, aiohttp.ClientError) as exc:
                             raise GenerateError("无法读取魔搭返回的图片。", retryable=True) from exc
                 else:
+                    override_timeout = api_timeout_seconds if index == 0 else None
+                    timeout_seconds = override_timeout or provider.timeout_seconds or default_timeout
                     async with asyncio.timeout(timeout_seconds):
+                        overrides = {"quality": quality} if index == 0 and quality else {}
                         image, used = await generate_with_provider(
                             provider, prompt, size if index == 0 else "",
                             aspect if index == 0 else fallback_aspect, timeout_seconds,
+                            **overrides,
+                            **({"reference_images": reference_images, "operation": operation} if reference_images else {}),
                         )
             except (TimeoutError, aiohttp.ClientError, GenerateError) as exc:
                 if isinstance(exc, GenerateError) and not (
@@ -345,6 +452,8 @@ class ModelScopeImagePlugin(Star):
                 ):
                     raise
                 if len(providers) == 1:
+                    if isinstance(exc, TimeoutError) and provider.protocol != LEGACY_PROVIDER:
+                        raise TimeoutError(f"API 生图超过 {timeout_seconds} 秒，请求已超时。") from exc
                     raise
                 failure = describe_draw_failure(exc)
                 logger.warning("绘图接口「%s」失败：%s", provider.name, failure)
@@ -493,8 +602,28 @@ class ModelScopeImagePlugin(Star):
         seed: int = -1,
         negative_prompt: str = "",
         lora_names: str = "",
+        quality: str = "",
+        count: int = 1,
+        options_only: bool = False,
+        operation: str = "generate",
+        reference_source: str = "auto",
     ) -> ToolExecResult:
         """执行框架托管的后台出图，将结果交回框架通知用户。"""
+        if options_only and self.active_provider.protocol == LEGACY_PROVIDER:
+            return json.dumps({
+                "ok": True,
+                "status": "options",
+                "model": self.model,
+                "defaults": {"size": self.p_size, "steps": self.p_steps, "guidance": self.p_guidance},
+                "ranges": {"steps": [self.step_min, self.step_max], "guidance": [self.guid_min, self.guid_max]},
+                "notes": self.preset_notes,
+                "available_loras": [
+                    {key: entry.get(key) for key in ("alias", "note", "default_weight")}
+                    for entry in self._usable_loras()
+                ],
+                "max_images_per_call": self.max_images_per_call,
+                "instruction": "If user requested an image, call this tool with a prompt and omit options_only.",
+            }, ensure_ascii=False)
         prompt = str(prompt or "").strip()
         if not prompt:
             return json.dumps(
@@ -523,6 +652,26 @@ class ModelScopeImagePlugin(Star):
                 },
                 ensure_ascii=False,
             )
+        if type(count) is not int or not 1 <= count <= self.max_images_per_call:
+            return json.dumps({
+                "ok": False, "reason": "invalid_image_count",
+                "message": f"单次出图张数必须是 1 到 {self.max_images_per_call} 的整数。",
+                "max_images_per_call": self.max_images_per_call,
+                "instruction": "Use the configured limit and ask the user before generating another batch.",
+            }, ensure_ascii=False)
+        session = await self._reference_session(event)
+        references: tuple[ReferenceImage, ...] = ()
+        if operation != "generate":
+            if operation not in ("reference", "edit") or self.active_provider.protocol == LEGACY_PROVIDER:
+                return json.dumps({
+                    "ok": False, "reason": "invalid_image_operation",
+                    "message": "参考图和图片修改需要使用 API 生图工具。",
+                }, ensure_ascii=False)
+            try:
+                references = await self._chat_references(event, reference_source, session)
+            except ValueError as exc:
+                return json.dumps({"ok": False, "reason": "missing_or_invalid_reference", "message": str(exc)},
+                                  ensure_ascii=False)
 
         # LoRA 白名单匹配放在耗时的出图之前、同步做一遍（纯本地读文件 + 字典
         # 查找，很快，不影响上面"出图后台化"的效果）。用 classify_lora_request()
@@ -580,33 +729,54 @@ class ModelScopeImagePlugin(Star):
                 )
             loras_matched = accepted
 
-        try:
-            generated, used = await self._generate(
-                prompt,
-                aspect=aspect,
-                steps=steps,
-                guidance=guidance,
-                seed=seed,
-                negative_prompt=negative_prompt,
-                lora_names=lora_names,
-            )
-        except asyncio.CancelledError:
-            logger.info("后台出图任务已由 AstrBot 取消")
-            raise
-        except Exception as exc:  # noqa: BLE001
-            logger.error("后台出图失败：%s", exc)
-            return json.dumps(
-                {
-                    "ok": False,
-                    "status": "failed",
-                    "message": describe_draw_failure(exc),
-                    "instruction": (
-                        "Notify the user that image generation ended without an image. "
-                        "Wait for a new user request before retrying."
-                    ),
-                },
-                ensure_ascii=False,
-            )
+        options: dict[str, Any] = {
+            "aspect": aspect, "steps": steps, "guidance": guidance, "seed": seed,
+            "negative_prompt": negative_prompt, "lora_names": lora_names,
+        }
+        if quality:
+            options["quality"] = quality
+        if references:
+            options.update(reference_images=references, operation=operation)
+        results, images = [], []
+        failure = ""
+        for _ in range(count):
+            try:
+                generated, used = await self._generate(prompt, **options)
+            except asyncio.CancelledError:
+                logger.info("后台出图任务已由 AstrBot 取消")
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.error("后台出图失败：%s", exc)
+                failure = describe_draw_failure(exc)
+                break
+            result, image = await self._tool_image_result(event, prompt, generated, used, loras_matched, session)
+            results.append(result)
+            if image is not None:
+                images.append(image)
+
+        if not results:
+            return json.dumps({
+                "ok": False, "status": "failed", "message": failure,
+                "instruction": "Tell the user the image generation failed. Wait for a new request before retrying.",
+            }, ensure_ascii=False)
+        if count == 1:
+            result = results[0]
+        else:
+            result = {
+                "ok": True, "status": "partial" if failure else "succeeded",
+                "requested_count": count, "generated_count": len(results), "images": results,
+                "instruction": "Send images with an image_url, and deliver any attached image whose image_sent is false. "
+                               "When image_sent is true, the corresponding image has already been delivered. "
+                               "If generation stopped early, report the number of images completed.",
+            }
+            if failure:
+                result["message"] = failure
+        summary = json.dumps(result, ensure_ascii=False)
+        if not images:
+            return summary
+        return CallToolResult(content=[TextContent(type="text", text=summary), *images])
+
+    async def _tool_image_result(self, event, prompt, generated, used, loras_matched, session):
 
         result = {
             "ok": True,
@@ -628,7 +798,7 @@ class ModelScopeImagePlugin(Star):
                     "The image was generated, but its visual content could not be attached. "
                     "Use image_url to send it; do not claim to have inspected the image."
                 )
-                return json.dumps(result, ensure_ascii=False)
+                return result, None
         else:
             image = make_image_content(*generated)
             chain = MessageChain()
@@ -645,10 +815,9 @@ class ModelScopeImagePlugin(Star):
                 result["image_sent"] = True
                 result["instruction"] = "The image has already been delivered to the user."
         result["image_attached"] = True
-        await self.save_image_history(image.data, image.mimeType, "tool", prompt, used)
-        return CallToolResult(
-            content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=False)), image]
-        )
+        archive_id = await self.save_image_history(image.data, image.mimeType, "tool", prompt, used)
+        self._remember_reference(session, archive_id)
+        return result, image
 
     # ================================================================ 命令模式
     @filter.command(COMMAND_NAME)
@@ -675,9 +844,11 @@ class ModelScopeImagePlugin(Star):
             yield event.plain_result(f"出图失败：{e}")
             return
 
+        session = await self._reference_session(event)
         if not isinstance(generated, str):
             raw, mime = generated
-            await self.save_image_history(raw, mime, "command", prompt, used)
+            archive_id = await self.save_image_history(raw, mime, "command", prompt, used)
+            self._remember_reference(session, archive_id)
             yield event.chain_result(
                 [Plain(f"提示词：{prompt}\n{format_params(used)}"), Image.fromBytes(raw)]
             )
@@ -690,4 +861,5 @@ class ModelScopeImagePlugin(Star):
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             logger.warning("下载命令生成的图片以保存历史失败：%s", exc)
         else:
-            await self.save_image_history(raw, mime, "command", prompt, used)
+            archive_id = await self.save_image_history(raw, mime, "command", prompt, used)
+            self._remember_reference(session, archive_id)

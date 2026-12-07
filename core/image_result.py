@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import base64
+import binascii
+from io import BytesIO
 
 import aiohttp
 from mcp.types import ImageContent
+from PIL import Image
 
 from .constants import MAX_IMAGE_BYTES
+
+type ReferenceImage = tuple[bytes, str]
+_REFERENCE_FORMATS = ("PNG", "JPEG", "WEBP")
 
 
 def sniff_image_mime(raw: bytes | bytearray, fallback: str = "image/png") -> str:
@@ -44,6 +50,25 @@ def validate_image(raw: bytes) -> tuple[bytes, str]:
     mime = sniff_image_mime(raw, fallback="")
     if not mime:
         raise ValueError("图片为空或不是支持的 PNG、JPEG、WebP 格式")
+    return raw, mime
+
+
+def validate_reference_image(data: bytes | str) -> ReferenceImage:
+    if isinstance(data, str):
+        if len(data) > ((MAX_IMAGE_BYTES + 2) // 3) * 4:
+            raise ValueError("参考图超过 20 MiB。")
+        try:
+            data = base64.b64decode(data, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError("参考图编码无效。") from exc
+    raw, mime = validate_image(data)
+    try:
+        with Image.open(BytesIO(raw), formats=_REFERENCE_FORMATS) as image:
+            if image.width * image.height > 16_777_216 or getattr(image, "is_animated", False):
+                raise ValueError("请使用不超过 1678 万像素的静态参考图。")
+            image.verify()
+    except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise ValueError("参考图无法读取，请使用有效的 PNG、JPEG 或 WebP。") from exc
     return raw, mime
 
 

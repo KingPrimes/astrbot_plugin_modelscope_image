@@ -15,6 +15,8 @@ from uuid import uuid4
 
 from PIL import Image, ImageOps
 
+from .constants import MAX_IMAGE_BYTES
+
 HISTORY_PAGE_SIZE = 12
 HISTORY_MAX_ITEMS = 50
 HISTORY_MAX_BYTES = 256 * 1024 * 1024
@@ -35,7 +37,7 @@ class ImageHistory:
             reverse=True,
         )
 
-    def save(self, image_data: bytes | str, mime: str, source: str, prompt: str, params: dict) -> None:
+    def save(self, image_data: bytes | str, mime: str, source: str, prompt: str, params: dict) -> str:
         raw = base64.b64decode(image_data) if isinstance(image_data, str) else image_data
         created_at = time.time_ns()
         item_id = f"{created_at:019d}.{uuid4().hex}"
@@ -69,6 +71,7 @@ class ImageHistory:
                 size += sum(file.stat().st_size for file in path.iterdir() if file.is_file())
                 if count > HISTORY_MAX_ITEMS or size > HISTORY_MAX_BYTES:
                     shutil.rmtree(path)
+        return item_id
 
     def page(self, page: int) -> dict:
         with self._lock:
@@ -92,13 +95,25 @@ class ImageHistory:
                 items.append({**summary, "thumbnail_b64": base64.b64encode(thumbnail).decode("ascii")})
             return {"items": items, "page": page, "pages": pages, "total": total}
 
-    def read(self, item_id: str) -> dict:
+    def _entry(self, item_id: str) -> Path:
         if not _ITEM_ID.fullmatch(item_id):
             raise FileNotFoundError
         path = self.directory / item_id
+        if path.is_symlink():
+            raise FileNotFoundError
+        return path
+
+    def read_original(self, item_id: str) -> bytes:
         with self._lock:
-            if path.is_symlink():
+            original = self._entry(item_id) / "original"
+            if original.is_symlink():
                 raise FileNotFoundError
+            with original.open("rb") as file:
+                return file.read(MAX_IMAGE_BYTES + 1)
+
+    def read(self, item_id: str) -> dict:
+        with self._lock:
+            path = self._entry(item_id)
             item = json.loads((path / "metadata.json").read_text(encoding="utf-8"))
             raw = (path / "original").read_bytes()
             return {**item, "image_b64": base64.b64encode(raw).decode("ascii")}

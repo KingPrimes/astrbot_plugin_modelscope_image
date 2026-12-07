@@ -14,8 +14,9 @@
   <nav class="tabs" id="tabs">
     <button class="tab" data-tab="test" type="button">
       <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M12 2l1.8 6.2L20 10l-6.2 1.8L12 18l-1.8-6.2L4 10l6.2-1.8L12 2z"/></svg>
-      专业生图
+      魔搭生图
     </button>
+    <button class="tab" data-tab="api" type="button">API 生图</button>
     <button class="tab" data-tab="history" type="button">图片历史</button>
     <button class="tab" data-tab="config" type="button">
       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
@@ -115,6 +116,83 @@
     </div>
   </section>
 
+  <section class="panel" data-panel="api" aria-labelledby="api_title">
+    <div class="workbench-columns">
+      <form class="card workbench-card" id="api_form">
+        <h2 id="api_title">API 生图</h2>
+        <fieldset class="workbench-fields" id="api_fields" disabled>
+          <label class="field">
+            <span>绘图接口</span>
+            <select id="api_provider" required></select>
+          </label>
+          <p class="hint-inline" id="api_model"></p>
+          <label class="field">
+            <span>提示词</span>
+            <textarea id="api_prompt" maxlength="2000" required placeholder="描述画面主体、环境、构图和光线"></textarea>
+          </label>
+          <div class="api-reference-section">
+            <label class="field"><span>生成方式</span>
+              <select id="api_operation">
+                <option value="generate">文生图</option>
+                <option value="reference">参考图生图</option>
+                <option value="edit">修改图片</option>
+              </select>
+            </label>
+            <div id="api_reference_fields" hidden>
+              <div class="api-reference-actions">
+                <label class="field"><span>上传参考图</span>
+                  <input id="api_reference_upload" type="file" accept="image/png,image/jpeg,image/webp" multiple>
+                </label>
+                <button type="button" id="api_choose_history" class="ghost">从图片历史选图</button>
+              </div>
+              <p class="hint-inline" id="api_reference_limit"></p>
+              <ul id="api_references" class="api-references"></ul>
+              <p class="meta" id="api_reference_status" role="status"></p>
+            </div>
+          </div>
+          <div class="grid api-image-options">
+            <label class="field" id="api_size_field">
+              <span>图像大小</span>
+              <input id="api_size" list="api_sizes" maxlength="32">
+              <datalist id="api_sizes"></datalist>
+            </label>
+            <label class="field" id="api_aspect_field">
+              <span>宽高比</span>
+              <select id="api_aspect" data-aspect-options></select>
+            </label>
+            <label class="field" id="api_quality_field">
+              <span>画质</span>
+              <select id="api_quality" data-quality-options></select>
+            </label>
+            <label class="field">
+              <span>出图超时（秒） <em>留空使用接口默认值</em></span>
+              <input id="api_timeout" type="number" min="30" max="3600" step="1">
+            </label>
+          </div>
+          <p id="api_options_hint" class="hint-inline"></p>
+        </fieldset>
+        <button type="submit" class="primary" id="api_go" disabled>开始生图</button>
+        <p id="api_draft_status" class="meta" role="status"></p>
+      </form>
+      <section class="card workbench-card workbench-result" aria-labelledby="api_result_title">
+        <header class="result-header">
+          <h2 id="api_result_title">生成图片</h2>
+          <div class="api-reference-actions">
+            <button type="button" class="ghost" id="api_force_fetch" disabled>强制获取</button>
+            <button type="button" class="ghost" id="api_edit_result" hidden>继续编辑</button>
+            <a class="result-download hidden" id="api_download" download>下载图片</a>
+          </div>
+        </header>
+        <p class="meta" id="api_status" role="status"></p>
+        <div class="preview-stage">
+          <p id="api_empty">生成的图片将显示在这里</p>
+          <img id="api_preview" class="result-img hidden" alt="API 生成结果">
+        </div>
+        <pre id="api_params" class="hidden"></pre>
+      </section>
+    </div>
+  </section>
+
   <section class="panel" data-panel="history" aria-labelledby="history_title">
     <header class="history-header">
       <h2 id="history_title">图片历史</h2>
@@ -186,8 +264,12 @@
         </label>
 
         <label class="field">
-          <span>单次出图超时（秒）</span>
+          <span>默认出图超时（秒）</span>
           <input id="c_timeout" type="number" min="30" max="3600" step="10">
+        </label>
+        <label class="field">
+          <span>LLM 单次出图张数上限</span>
+          <input id="c_image_limit" type="number" min="1" max="10" step="1" value="2">
         </label>
 
         <label class="field">
@@ -199,7 +281,7 @@
         </label>
 
         <label class="field full">
-          <span>模型推荐参数 <em>JSON 或纯文本，会同步到 AI 绘图工具描述</em></span>
+          <span>模型推荐参数 <em>JSON 或纯文本，AI 可按需读取</em></span>
           <textarea id="c_preset" class="tall" placeholder='{"steps": 8, "guidance": 1, "size": "832x1216", "notes": "..."}'></textarea>
           <div class="hint-inline">JSON 写法能被解析出兜底值；notes 字段是给 AI 看的说明</div>
         </label>
@@ -277,6 +359,9 @@
         <p class="meta provider-model-status" data-model-status role="status" hidden></p>
       </div>
       <label class="field" data-size-field><span data-size-label></span><input data-field="size" maxlength="32"></label>
+      <label class="field" data-aspect-field><span>默认宽高比（可选）</span><select data-field="aspect" data-aspect-options></select></label>
+      <label class="field" data-quality-field><span>默认画质（可选）</span><select data-field="quality" data-quality-options></select></label>
+      <label class="field"><span>出图超时（秒，可选）</span><input data-field="timeout_seconds" type="number" min="30" max="3600" step="1"></label>
       <label class="field" data-image-model><span>绘图工具模型 ID（可选）</span><input data-field="image_model" maxlength="200"></label>
     </div>
   </li>
@@ -292,6 +377,7 @@
     <figure class="history-original">
       <img id="history_image" alt="历史生成原图">
       <a class="result-download" id="history_download" download>下载原图</a>
+      <button type="button" id="history_reference" class="ghost">选为 API 参考图</button>
     </figure>
     <dl id="history_params"></dl>
   </div>
