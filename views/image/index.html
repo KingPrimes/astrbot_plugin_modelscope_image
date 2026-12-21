@@ -130,6 +130,10 @@
             <span>提示词</span>
             <textarea id="api_prompt" maxlength="2000" required placeholder="描述画面主体、环境、构图和光线"></textarea>
           </label>
+          <label class="field" id="api_negative_field" hidden>
+            <span>负向提示词</span>
+            <textarea id="api_negative" maxlength="4000" placeholder="留空使用接口默认值"></textarea>
+          </label>
           <div class="api-reference-section">
             <label class="field"><span>生成方式</span>
               <select id="api_operation">
@@ -152,7 +156,7 @@
           </div>
           <div class="grid api-image-options">
             <label class="field" id="api_size_field">
-              <span>图像大小</span>
+              <span id="api_size_label">图像大小</span>
               <input id="api_size" list="api_sizes" maxlength="32">
               <datalist id="api_sizes"></datalist>
             </label>
@@ -163,6 +167,10 @@
             <label class="field" id="api_quality_field">
               <span>画质</span>
               <select id="api_quality" data-quality-options></select>
+            </label>
+            <label class="field" id="api_steps_field" hidden>
+              <span>推理步数或预设</span>
+              <input id="api_steps" list="imagifly_steps" maxlength="32" placeholder="正整数或预设">
             </label>
             <label class="field">
               <span>出图超时（秒） <em>留空使用接口默认值</em></span>
@@ -194,15 +202,33 @@
   </section>
 
   <section class="panel" data-panel="history" aria-labelledby="history_title">
-    <header class="history-header">
-      <h2 id="history_title">图片历史</h2>
-      <button type="button" class="ghost" id="history_refresh" disabled>刷新</button>
+    <header class="history-header history-toolbar">
+      <div class="history-actions">
+        <h2 id="history_title">图片历史</h2>
+        <span id="history_page" aria-live="polite"></span>
+      </div>
+      <div class="history-actions">
+        <label>每页
+          <select id="history_page_size" aria-label="每页图片数量" disabled>
+            <option value="10">10 张</option>
+            <option value="20">20 张</option>
+            <option value="30">30 张</option>
+            <option value="50">50 张</option>
+          </select>
+        </label>
+        <button type="button" class="ghost" id="history_refresh" disabled>刷新</button>
+      </div>
     </header>
+    <div class="history-actions history-selection" id="history_selection" hidden>
+      <label><input type="checkbox" id="history_all">全选本页</label>
+      <span id="history_count" aria-live="polite"></span>
+      <button type="button" class="ghost history-danger" id="history_delete_selected" disabled>删除所选</button>
+    </div>
     <p class="meta" id="history_status" role="status" hidden></p>
     <div class="history-grid" id="history_grid"></div>
     <nav class="history-pages" aria-label="图片历史分页" id="history_pages" hidden>
       <button type="button" class="ghost" id="history_prev" disabled>上一页</button>
-      <span id="history_page"></span>
+      <span id="history_numbers"></span>
       <button type="button" class="ghost" id="history_next" disabled>下一页</button>
     </nav>
   </section>
@@ -281,6 +307,13 @@
             <span>出图时先发一行「尺寸｜步数｜CFG｜seed」</span>
           </div>
         </label>
+        <label class="field">
+          <span>允许 LLM 查看生成图片</span>
+          <div class="switch">
+            <input id="c_llm_view_images" type="checkbox" checked>
+            <span>关闭后仅向 LLM 返回文字，仍向用户发图并保存历史</span>
+          </div>
+        </label>
 
         <label class="field full">
           <span>模型推荐参数 <em>JSON 或纯文本，AI 可按需读取</em></span>
@@ -325,6 +358,15 @@
   </section>
 </div>
 
+<datalist id="imagifly_steps">
+  <option value="low">低</option>
+  <option value="standard">标准</option>
+  <option value="high">高</option>
+</datalist>
+<datalist id="imagifly_tiers">
+  <option value="1k"></option>
+  <option value="2k"></option>
+</datalist>
 <template id="provider_template">
   <li class="provider-row">
     <div class="provider-header">
@@ -348,6 +390,7 @@
             <select data-field="models_path">
               <option value="/v1/models">/v1/models</option>
               <option value="/v1beta/models">/v1beta/models</option>
+              <option value="/v1/images/models">/v1/images/models</option>
               <option value="manual">手动指定</option>
             </select>
           </label>
@@ -363,6 +406,8 @@
       <label class="field" data-size-field><span data-size-label></span><input data-field="size" maxlength="32"></label>
       <label class="field" data-aspect-field><span>默认宽高比（可选）</span><select data-field="aspect" data-aspect-options></select></label>
       <label class="field" data-quality-field><span>默认画质（可选）</span><select data-field="quality" data-quality-options></select></label>
+      <label class="field" data-imagifly hidden><span>默认推理步数或预设（可选）</span><input data-field="steps" list="imagifly_steps" maxlength="32" placeholder="正整数或 low / standard / high"></label>
+      <label class="field full" data-imagifly hidden><span>默认负向提示词（可选）</span><textarea data-field="negative_prompt" maxlength="4000"></textarea></label>
       <label class="field"><span>出图超时（秒，可选）</span><input data-field="timeout_seconds" type="number" min="30" max="3600" step="1"></label>
       <label class="field" data-image-model><span>绘图工具模型 ID（可选）</span><input data-field="image_model" maxlength="200"></label>
     </div>
@@ -378,10 +423,23 @@
   <div class="history-detail" id="history_detail" hidden>
     <figure class="history-original">
       <img id="history_image" alt="历史生成原图">
-      <a class="result-download" id="history_download" download>下载原图</a>
-      <button type="button" id="history_reference" class="ghost">选为 API 参考图</button>
+      <div class="history-actions">
+        <a class="result-download" id="history_download" download>下载原图</a>
+        <button type="button" id="history_reference" class="ghost">选为 API 参考图</button>
+        <button type="button" id="history_delete" class="ghost history-danger">删除图片</button>
+      </div>
     </figure>
     <dl id="history_params"></dl>
+  </div>
+</dialog>
+
+<dialog class="history-dialog" id="history_confirm" aria-labelledby="history_confirm_title" aria-describedby="history_confirm_text">
+  <h2 id="history_confirm_title">删除历史图片？</h2>
+  <p id="history_confirm_text"></p>
+  <p class="meta" id="history_confirm_status" role="status" hidden></p>
+  <div class="history-actions">
+    <button type="button" class="ghost" id="history_cancel" autofocus>取消</button>
+    <button type="button" class="ghost" id="history_confirm_delete">确认删除</button>
   </div>
 </dialog>
 

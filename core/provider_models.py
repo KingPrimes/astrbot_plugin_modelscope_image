@@ -1,4 +1,4 @@
-"""Fetch the configured gateway's OpenAI- or Gemini-format model catalog."""
+"""读取各绘图接口的模型目录。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import json
 from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
+
+from .providers import IMAGIFLY_TIERS
 
 _MAX_PAGE_BYTES = 4 * 1024 * 1024
 
@@ -46,14 +48,15 @@ async def list_provider_models(
         raise ValueError("接口返回的模型列表格式无效，可手动填写模型 ID。") from exc
     if not isinstance(payload, dict):
         raise ValueError("接口返回的模型列表格式无效，可手动填写模型 ID。")
-    records = payload.get("data")
+    imagifly = protocol == "imagifly"
+    records = payload.get("models" if imagifly else "data")
     id_field = "id"
-    if not isinstance(records, list):
+    if not imagifly and not isinstance(records, list):
         records, id_field = payload.get("models"), "name"
     if not isinstance(records, list):
         raise ValueError("接口返回的模型列表格式无效，可手动填写模型 ID。")
 
-    models = {}
+    models: dict[str, dict] = {}
     for record in records:
         if not isinstance(record, dict) or not isinstance(record.get(id_field), str):
             continue
@@ -61,11 +64,20 @@ async def list_provider_models(
         if id_field == "name" or protocol == "gemini":
             identifier = identifier.removeprefix("models/")
         if identifier and len(identifier) <= 200:
-            label = record.get("displayName")
-            models.setdefault(identifier, label[:200] if isinstance(label, str) else "")
+            label = record.get("label" if imagifly else "displayName")
+            item: dict = {"id": identifier, "label": label[:200] if isinstance(label, str) else ""}
+            if imagifly:
+                limit = record.get("referenceImageLimit")
+                if type(limit) is int and limit >= 0:
+                    item["reference_limit"] = limit
+                tiers = record.get("resolutionTiers")
+                if isinstance(tiers, list):
+                    item["tiers"] = [tier for tier in tiers if tier in IMAGIFLY_TIERS]
+                if type(record.get("supportsSteps")) is bool:
+                    item["supports_steps"] = record["supportsSteps"]
+            models.setdefault(identifier, item)
     token = payload.get("nextPageToken")
     return {
-        "items": [{"id": identifier, "label": models[identifier]}
-                  for identifier in sorted(models, key=str.casefold)],
+        "items": [models[identifier] for identifier in sorted(models, key=str.casefold)],
         "next_page_token": token if isinstance(token, str) and len(token) <= 2048 else "",
     }

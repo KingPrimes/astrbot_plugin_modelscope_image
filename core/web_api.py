@@ -34,6 +34,7 @@ from .constants import (
     PLUGIN_NAME,
     PROMPT_MAX_LEN,
 )
+from .image_history import HISTORY_PAGE_SIZE
 from .image_result import ReferenceImage, download_image, validate_reference_image
 from .model_catalog import (
     CATALOG_PAGE_SIZE,
@@ -48,18 +49,20 @@ from .param_utils import workbench_size_presets
 from .provider_models import list_provider_models
 from .providers import (
     DEFAULT_MODELSCOPE_URL,
-    GEMINI_RATIOS,
-    IMAGE_QUALITIES,
+    IMAGIFLY_REFERENCE_BYTES,
+    IMAGIFLY_URL,
     LEGACY_PROVIDER,
     MAX_PROFILES,
-    MODEL_LIST_PATHS,
     PROTOCOLS,
-    QUALITY_PROTOCOLS,
     http_base_url,
+    imagifly_steps,
     modelscope_position,
     provider_api_key,
     read_providers,
     read_timeout_seconds,
+    valid_aspect,
+    valid_models_path,
+    valid_quality,
     valid_size,
 )
 
@@ -145,6 +148,7 @@ class ImageWebApi:
         "timeout_seconds": int,
         "max_images_per_call": int,
         "show_params": bool,
+        "llm_view_images": bool,
     }
 
     def __init__(self, plugin) -> None:
@@ -200,6 +204,12 @@ class ImageWebApi:
             "文生图页面：读取历史原图及生成参数",
         )
         register(
+            f"{PAGE_API_PREFIX}/history/delete",
+            self.delete_history,
+            ["POST"],
+            "文生图页面：删除选中的历史图片",
+        )
+        register(
             f"{PAGE_API_PREFIX}/loras",
             self.get_loras,
             ["GET"],
@@ -249,7 +259,7 @@ class ImageWebApi:
                for value, limit in zip(values, limits, strict=True)):
             return _err("模型列表查询参数无效。")
         identifier, api_url, protocol, models_path, api_key, page_token = values
-        if protocol not in PROTOCOLS or models_path not in MODEL_LIST_PATHS:
+        if protocol not in PROTOCOLS or not valid_models_path(protocol, models_path):
             return _err("请选择有效的协议和模型列表路径。")
         try:
             api_url = http_base_url(api_url.strip())
@@ -366,6 +376,8 @@ class ImageWebApi:
                 "default_provider": p.default_provider,
                 "modelscope_position": p.modelscope_position,
                 "provider_protocols": PROTOCOLS,
+                "imagifly_url": IMAGIFLY_URL,
+                "imagifly_reference_max_bytes": IMAGIFLY_REFERENCE_BYTES,
                 "provider_limit": MAX_PROFILES,
                 "max_images_per_call": p.max_images_per_call,
                 "max_images_limit": MAX_IMAGES_PER_CALL,
@@ -383,6 +395,7 @@ class ImageWebApi:
                 "default_negative_prompt": str(cfg.get("default_negative_prompt") or ""),
                 "timeout_seconds": int(cfg.get("timeout_seconds") or 280),
                 "show_params": bool(cfg.get("show_params", True)),
+                "llm_view_images": p.llm_view_images,
                 # 解析后的实际生效值，方便对照
                 "effective": {
                     "model": p.model,
@@ -548,17 +561,15 @@ class ImageWebApi:
             inputs["references"] = reference_items
             try:
                 read_timeout_seconds(draft["timeout_seconds"])
+                if provider.protocol == "imagifly":
+                    imagifly_steps(draft["steps"])
             except ValueError as exc:
                 return _err(str(exc))
             if draft["size"] and not valid_size(provider.protocol, draft["size"]):
                 return _err("尺寸格式无效，请选择接口支持的尺寸。")
-            if draft["aspect"] and (
-                provider.protocol == "chat_completions" or draft["aspect"] not in GEMINI_RATIOS
-            ):
+            if draft["aspect"] and not valid_aspect(provider.protocol, draft["aspect"]):
                 return _err("宽高比选项无效。")
-            if draft["quality"] and (
-                provider.protocol not in QUALITY_PROTOCOLS or draft["quality"] not in IMAGE_QUALITIES
-            ):
+            if draft["quality"] and not valid_quality(provider.protocol, draft["quality"]):
                 return _err("画质选项无效。")
         elif data.get("workspace") == LEGACY_PROVIDER:
             inputs["provider_id"] = LEGACY_PROVIDER
@@ -650,10 +661,15 @@ class ImageWebApi:
                 return _err(f"每次最多使用 {MAX_REFERENCE_IMAGES} 张参考图。")
             operation = data.get("operation") or "generate"
             refs = await asyncio.to_thread(self._read_references, items) if items else ()
+            provider_id = overrides.get("provider_id")
+            provider = (next((item for item in p.providers if item.id == provider_id), None)
+                        if provider_id else p.active_provider)
+            steps = (imagifly_steps(data.get("steps", "")) if provider and provider.protocol == "imagifly"
+                     else _int(data.get("steps"), 0))
             generated, used = await p._generate(
                 prompt,
                 size=str(data.get("size", "") or "").strip(),
-                steps=_int(data.get("steps"), 0),
+                steps=steps,
                 guidance=_float(data.get("guidance"), 0.0),
                 seed=_int(data.get("seed"), -1),
                 negative_prompt=str(data.get("negative_prompt", "") or "").strip(),
@@ -706,7 +722,10 @@ class ImageWebApi:
         if page < 1:
             return _err("页码必须是正整数")
         try:
-            return _ok(await asyncio.to_thread(self.plugin.image_history.page, page))
+            page_size = int(request.query.get("page_size", str(HISTORY_PAGE_SIZE)))
+            return _ok(await asyncio.to_thread(self.plugin.image_history.page, page, page_size))
+        except (TypeError, ValueError):
+            return _err("每页图片数量无效。")
         except OSError as exc:
             logger.warning("读取出图历史失败：%s", exc)
             return _err("读取图片历史失败，请重试。")
@@ -722,6 +741,27 @@ class ImageWebApi:
         except (OSError, TypeError, ValueError) as exc:
             logger.warning("读取历史图片失败：%s", exc)
             return _err("读取历史图片失败，请重试。")
+
+    async def delete_history(self) -> dict:
+        if not request.username:
+            return _err("请登录 AstrBot 控制台后删除图片历史。")
+        data = await request.json(default={})
+        ids = data.get("ids") if isinstance(data, dict) else None
+        if not isinstance(ids, list):
+            return _err("请选择要删除的历史图片。")
+        try:
+            result = await asyncio.to_thread(self.plugin.image_history.delete, ids)
+        except ValueError as exc:
+            return _err(str(exc))
+        except OSError as exc:
+            logger.warning("删除图片历史失败：%s", exc)
+            return _err("删除图片历史失败，请重试。")
+        removed = set(result["deleted"] + result["missing"])
+        for state in self._workbenches.values():
+            if state.result and state.result.get("archive_id") in removed:
+                state.result["archive_id"] = None
+        self.plugin.forget_references(removed)
+        return _ok(result)
 
     # ── LoRA 白名单 ──────────────────────────────────────
 

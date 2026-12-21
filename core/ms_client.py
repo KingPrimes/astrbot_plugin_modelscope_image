@@ -24,10 +24,12 @@ class GenerateError(RuntimeError):
         *,
         http_status: int | None = None,
         content_rejected: bool = False,
+        public_message: str = "",
     ):
         super().__init__(message)
         self.http_status = http_status
         self.content_rejected = content_rejected
+        self.public_message = public_message
         self.retryable = retryable and not content_rejected
 
 
@@ -68,6 +70,8 @@ def describe_draw_failure(error: Exception) -> str:
     if isinstance(error, GenerateError):
         if error.content_rejected:
             return "这次出图请求未通过接口的内容审核。"
+        if error.public_message:
+            return error.public_message
         if error.http_status is not None:
             return f"这次出图失败，接口返回了 HTTP {error.http_status}。"
         return str(error)

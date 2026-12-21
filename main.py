@@ -72,6 +72,7 @@ from .core.provider_client import generate_with_provider
 from .core.providers import (
     DEFAULT_MODELSCOPE_URL,
     IMAGE_QUALITIES,
+    IMAGIFLY_QUALITIES,
     LEGACY_PROVIDER,
     ImageProvider,
     modelscope_position,
@@ -123,7 +124,7 @@ class ModelScopeImagePlugin(Star):
             plugin=self,
             is_background_task=True,
         )
-        description, parameters = tool_schema.build_api_tool_schema()
+        description, parameters = tool_schema.build_api_tool_schema(self.active_provider.protocol)
         self._api_image_tool = ModelScopeGenerateImageTool(
             name=tool_schema.API_IMAGE_TOOL_NAME,
             description=description, parameters=parameters, plugin=self, is_background_task=True,
@@ -187,6 +188,7 @@ class ModelScopeImagePlugin(Star):
             config.get("api_url") or DEFAULT_MODELSCOPE_URL
         ).rstrip("/") + "/"
         self.show_params = bool(config.get("show_params", True))
+        self.llm_view_images = config.get("llm_view_images", True) is True
         self.max_images_per_call = int(clamp_or_default(
             config.get("max_images_per_call"), 1, MAX_IMAGES_PER_CALL, DEFAULT_IMAGES_PER_CALL_LIMIT,
         ))
@@ -244,6 +246,11 @@ class ModelScopeImagePlugin(Star):
             or config.get("default_negative_prompt")
             or ""
         ).strip()
+
+        if hasattr(self, "_api_image_tool"):
+            self._api_image_tool.description, self._api_image_tool.parameters = (
+                tool_schema.build_api_tool_schema(self.active_provider.protocol)
+            )
 
         logger.info(
             "模型=%s｜默认 %s(%s-%s)｜%s步(%s-%s)｜CFG %.1f(%s-%s)｜负向词 %s 个字符",
@@ -342,6 +349,11 @@ class ModelScopeImagePlugin(Star):
             if len(self._recent_images) > 128:
                 self._recent_images.popitem(last=False)
 
+    def forget_references(self, removed: set[str]) -> None:
+        for session, archive_id in list(self._recent_images.items()):
+            if archive_id in removed:
+                del self._recent_images[session]
+
     async def _chat_references(
         self, event: AstrMessageEvent, source: str, session: tuple[str, str, str] | None,
     ) -> tuple[ReferenceImage, ...]:
@@ -378,7 +390,7 @@ class ModelScopeImagePlugin(Star):
         self,
         prompt: str,
         size: str = "",
-        steps: int = 0,
+        steps: int | str = 0,
         guidance: float = 0,
         seed: int = -1,
         negative_prompt: str = "",
@@ -413,7 +425,10 @@ class ModelScopeImagePlugin(Star):
             providers = [item for item in providers if item.protocol != LEGACY_PROVIDER]
             if not providers:
                 raise ValueError("请配置支持图片输入的 API 绘图接口。")
-        if quality and quality not in IMAGE_QUALITIES:
+        if providers[0].protocol == "imagifly":
+            if quality and quality not in IMAGIFLY_QUALITIES:
+                raise ValueError("Imagifly 画质必须是 standard 或 high。")
+        elif quality and quality not in IMAGE_QUALITIES:
             raise ValueError("画质必须是 auto、low、medium 或 high。")
         failures = []
         default_timeout = self.timeout_seconds
@@ -425,7 +440,7 @@ class ModelScopeImagePlugin(Star):
                 if provider.protocol == LEGACY_PROVIDER:
                     legacy_size = (self._parse_aspect(aspect) or size) if index == 0 else self._parse_aspect(fallback_aspect)
                     image, used = await self._generate_modelscope(
-                        prompt, legacy_size, steps if index == 0 else 0,
+                        prompt, legacy_size, steps if index == 0 and isinstance(steps, int) else 0,
                         guidance if index == 0 else 0, seed if index == 0 else -1,
                         negative_prompt if index == 0 else "", lora_names if index == 0 else "",
                         retry=index + 1 == len(providers),
@@ -439,7 +454,9 @@ class ModelScopeImagePlugin(Star):
                     override_timeout = api_timeout_seconds if index == 0 else None
                     timeout_seconds = override_timeout or provider.timeout_seconds or default_timeout
                     async with asyncio.timeout(timeout_seconds):
-                        overrides = {"quality": quality} if index == 0 and quality else {}
+                        overrides: dict[str, Any] = {"quality": quality} if index == 0 and quality else {}
+                        if index == 0 and provider.protocol == "imagifly":
+                            overrides.update(steps=steps, negative_prompt=negative_prompt)
                         image, used = await generate_with_provider(
                             provider, prompt, size if index == 0 else "",
                             aspect if index == 0 else fallback_aspect, timeout_seconds,
@@ -597,7 +614,7 @@ class ModelScopeImagePlugin(Star):
         event: AstrMessageEvent,
         prompt: str = "",
         aspect: str = "",
-        steps: int = 0,
+        steps: int | str = 0,
         guidance: float = 0,
         seed: int = -1,
         negative_prompt: str = "",
@@ -607,6 +624,7 @@ class ModelScopeImagePlugin(Star):
         options_only: bool = False,
         operation: str = "generate",
         reference_source: str = "auto",
+        resolution_tier: str = "",
     ) -> ToolExecResult:
         """执行框架托管的后台出图，将结果交回框架通知用户。"""
         if options_only and self.active_provider.protocol == LEGACY_PROVIDER:
@@ -735,8 +753,12 @@ class ModelScopeImagePlugin(Star):
         }
         if quality:
             options["quality"] = quality
+        if resolution_tier and self.active_provider.protocol == "imagifly":
+            options["size"] = resolution_tier
         if references:
             options.update(reference_images=references, operation=operation)
+        # 同一批次使用同一个开关值，避免生成多张时出现两种交付方式。
+        view_images = self.llm_view_images
         results, images = [], []
         failure = ""
         for _ in range(count):
@@ -749,7 +771,9 @@ class ModelScopeImagePlugin(Star):
                 logger.error("后台出图失败：%s", exc)
                 failure = describe_draw_failure(exc)
                 break
-            result, image = await self._tool_image_result(event, prompt, generated, used, loras_matched, session)
+            result, image = await self._tool_image_result(
+                event, prompt, generated, used, loras_matched, session, view_images=view_images,
+            )
             results.append(result)
             if image is not None:
                 images.append(image)
@@ -769,6 +793,11 @@ class ModelScopeImagePlugin(Star):
                                "When image_sent is true, the corresponding image has already been delivered. "
                                "If generation stopped early, report the number of images completed.",
             }
+            if not view_images:
+                result["instruction"] = (
+                    "The plugin handles image delivery. Report any delivery or generation failures. "
+                    "Do not resend images or claim to have seen them."
+                )
             if failure:
                 result["message"] = failure
         summary = json.dumps(result, ensure_ascii=False)
@@ -776,8 +805,7 @@ class ModelScopeImagePlugin(Star):
             return summary
         return CallToolResult(content=[TextContent(type="text", text=summary), *images])
 
-    async def _tool_image_result(self, event, prompt, generated, used, loras_matched, session):
-
+    async def _tool_image_result(self, event, prompt, generated, used, loras_matched, session, *, view_images):
         result = {
             "ok": True,
             "status": "succeeded",
@@ -786,7 +814,19 @@ class ModelScopeImagePlugin(Star):
         if self.show_params:
             result["parameters"] = used
             result["summary"] = format_params(used)
-        if isinstance(generated, str):
+        if not view_images:
+            # 关闭时连临时下载链接也不交给模型，魔搭的 URL 由插件直接发给用户。
+            outgoing = Image.fromURL(generated) if isinstance(generated, str) else Image.fromBytes(generated[0])
+            await self._send_tool_image(event, outgoing, result)
+            result["image_attached"] = False
+            result["instruction"] += " Do not resend the image or claim to have seen it."
+            try:
+                raw, mime = await download_image(generated) if isinstance(generated, str) else generated
+            except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+                logger.warning("下载工具生成的图片以保存历史失败：%s", exc)
+                return result, None
+            image = None
+        elif isinstance(generated, str):
             result["image_url"] = generated
             result["instruction"] = "Send this image to the user using image_url. Generation is complete."
             try:
@@ -799,25 +839,31 @@ class ModelScopeImagePlugin(Star):
                     "Use image_url to send it; do not claim to have inspected the image."
                 )
                 return result, None
+            raw, mime = image.data, image.mimeType
         else:
-            image = make_image_content(*generated)
-            chain = MessageChain()
-            if self.show_params:
-                chain.chain.append(Plain(format_params(used)))
-            chain.chain.append(Image.fromBase64(image.data))
-            try:
-                await event.send(chain)
-            except Exception:  # noqa: BLE001
-                logger.exception("尝试发送生成的图片失败")
-                result["image_sent"] = False
-                result["instruction"] = "Image generation succeeded, but delivery to the chat failed."
-            else:
-                result["image_sent"] = True
-                result["instruction"] = "The image has already been delivered to the user."
-        result["image_attached"] = True
-        archive_id = await self.save_image_history(image.data, image.mimeType, "tool", prompt, used)
+            raw, mime = generated
+            image = make_image_content(raw, mime)
+            await self._send_tool_image(event, Image.fromBase64(image.data), result)
+        result["image_attached"] = image is not None
+        archive_id = await self.save_image_history(raw, mime, "tool", prompt, used)
         self._remember_reference(session, archive_id)
         return result, image
+
+    @staticmethod
+    async def _send_tool_image(event: AstrMessageEvent, outgoing: Image, result: dict) -> None:
+        chain = MessageChain()
+        if "summary" in result:
+            chain.chain.append(Plain(result["summary"]))
+        chain.chain.append(outgoing)
+        try:
+            await event.send(chain)
+        except Exception:  # noqa: BLE001
+            logger.exception("尝试发送生成的图片失败")
+            result["image_sent"] = False
+            result["instruction"] = "Image generation succeeded, but delivery to the chat failed."
+        else:
+            result["image_sent"] = True
+            result["instruction"] = "The image has already been delivered to the user."
 
     # ================================================================ 命令模式
     @filter.command(COMMAND_NAME)

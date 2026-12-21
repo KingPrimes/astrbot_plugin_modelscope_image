@@ -7,14 +7,23 @@ import re
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
+from .constants import NEGATIVE_PROMPT_MAX_LEN
+
 LEGACY_PROVIDER = "modelscope"
 PROTOCOLS = {
     "images": "OpenAI Images",
     "chat_completions": "Chat Completions",
     "responses": "OpenAI Responses",
     "gemini": "Gemini",
+    "imagifly": "梦飞 Imagifly",
 }
 DEFAULT_MODELSCOPE_URL = "https://api-inference.modelscope.cn/"
+IMAGIFLY_URL = "https://imagifly.net/api/v1"
+IMAGIFLY_MODELS_PATH = "/v1/images/models"
+IMAGIFLY_QUALITIES = ("standard", "high")
+IMAGIFLY_TIERS = ("1k", "2k")
+IMAGIFLY_STEPS = ("low", "standard", "high")
+IMAGIFLY_REFERENCE_BYTES = 10 * 1024 * 1024
 MAX_PROFILES = 8
 MODEL_LIST_PATHS = ("/v1/models", "/v1beta/models")
 MANUAL_MODEL = "manual"
@@ -40,6 +49,20 @@ class ImageProvider:
     aspect: str = ""
     quality: str = ""
     timeout_seconds: int | None = None
+    steps: int | str = ""
+    negative_prompt: str = ""
+
+
+def imagifly_steps(value: object) -> int | str:
+    if isinstance(value, str):
+        value = value.strip().lower()
+        if not value or value in IMAGIFLY_STEPS:
+            return value
+        if re.fullmatch(r"[0-9]{1,32}", value):
+            value = int(value)
+    if type(value) is int and value > 0:
+        return value
+    raise ValueError("Imagifly 步数请填写正整数、low、standard 或 high。")
 
 
 def read_timeout_seconds(value: object) -> int | None:
@@ -57,7 +80,25 @@ def read_timeout_seconds(value: object) -> int | None:
 
 
 def default_models_path(protocol: str) -> str:
+    if protocol == "imagifly":
+        return IMAGIFLY_MODELS_PATH
     return "/v1beta/models" if protocol == "gemini" else "/v1/models"
+
+
+def valid_models_path(protocol: str, path: str) -> bool:
+    return path == IMAGIFLY_MODELS_PATH if protocol == "imagifly" else path in MODEL_LIST_PATHS
+
+
+def valid_quality(protocol: str, quality: str) -> bool:
+    if protocol == "imagifly":
+        return quality in IMAGIFLY_QUALITIES
+    return protocol in QUALITY_PROTOCOLS and quality in IMAGE_QUALITIES
+
+
+def valid_aspect(protocol: str, aspect: str) -> bool:
+    if protocol == "imagifly":
+        return aspect == "Auto" or aspect in GEMINI_RATIOS
+    return protocol != "chat_completions" and aspect in GEMINI_RATIOS
 
 
 def http_base_url(value: str) -> str:
@@ -98,6 +139,8 @@ def provider_api_key(
 
 
 def valid_size(protocol: str, size: str) -> bool:
+    if protocol == "imagifly":
+        return size.lower() in IMAGIFLY_TIERS
     if protocol == "gemini":
         return size in GEMINI_SIZES
     return protocol in {"images", "responses"} and (
@@ -138,9 +181,14 @@ def read_providers(
             raise ValueError(f"第 {index} 套接口的 ID 无效或重复。")
         if protocol not in PROTOCOLS or not values["name"] or not values["model"]:
             raise ValueError(f"第 {index} 套接口需要名称、协议和模型 ID。")
+        if protocol == "imagifly":
+            values["api_url"] = values["api_url"] or IMAGIFLY_URL
+            values["size"] = values["size"].lower()
+            if values["aspect"].lower() == "auto":
+                values["aspect"] = "Auto"
         values["api_url"] = http_base_url(values["api_url"])
         values["models_path"] = values["models_path"] or default_models_path(protocol)
-        if values["models_path"] not in (*MODEL_LIST_PATHS, MANUAL_MODEL):
+        if values["models_path"] != MANUAL_MODEL and not valid_models_path(protocol, values["models_path"]):
             raise ValueError(f"第 {index} 套接口的模型列表路径无效。")
         if protocol == "gemini":
             values["model"] = values["model"].removeprefix("models/")
@@ -150,19 +198,22 @@ def read_providers(
                 values["aspect"] = values["aspect"] or values["size"]
                 values["size"] = ""
             values["size"] = values["size"].upper()
-        if values["aspect"] and (
-            protocol == "chat_completions" or values["aspect"] not in GEMINI_RATIOS
-        ):
+        if values["aspect"] and not valid_aspect(protocol, values["aspect"]):
             raise ValueError(f"第 {index} 套接口的默认宽高比无效。")
-        if values["quality"] and (
-            protocol not in QUALITY_PROTOCOLS or values["quality"] not in IMAGE_QUALITIES
-        ):
+        if values["quality"] and not valid_quality(protocol, values["quality"]):
             raise ValueError(f"第 {index} 套接口的默认画质无效。")
         if values["size"] and not valid_size(protocol, values["size"]):
             raise ValueError(f"第 {index} 套接口的默认尺寸或比例无效。")
         if protocol != "responses":
             values["image_model"] = ""
         try:
+            steps: int | str = ""
+            negative_prompt = ""
+            if protocol == "imagifly":
+                steps = imagifly_steps(item.get("steps", ""))
+                negative_prompt = item.get("negative_prompt", "")
+                if not isinstance(negative_prompt, str) or len(negative_prompt) > NEGATIVE_PROMPT_MAX_LEN:
+                    raise ValueError(f"负向提示词必须是 {NEGATIVE_PROMPT_MAX_LEN} 字以内的文本。")
             timeout_seconds = read_timeout_seconds(item.get("timeout_seconds"))
             values["api_key"] = provider_api_key(
                 values["api_key"], identifier, values["api_url"], protocol, previous,
@@ -170,7 +221,8 @@ def read_providers(
         except ValueError as exc:
             raise ValueError(f"第 {index} 套接口：{exc}") from exc
         seen.add(identifier)
-        providers.append(ImageProvider(**values, timeout_seconds=timeout_seconds))
+        providers.append(ImageProvider(**values, timeout_seconds=timeout_seconds,
+                                       steps=steps, negative_prompt=negative_prompt.strip()))
 
     if not isinstance(default, str) or default not in seen:
         raise ValueError("默认接口必须是已保存的一套接口。")

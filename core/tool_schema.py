@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from .constants import NEGATIVE_PROMPT_MAX_LEN
+from .providers import IMAGIFLY_QUALITIES, IMAGIFLY_STEPS, IMAGIFLY_TIERS
+
 IMAGE_TOOL_NAME = "llm_modelscope_generate_image"
 API_IMAGE_TOOL_NAME = "llm_api_generate_image"
 
@@ -17,21 +20,42 @@ _ASPECT = {
 }
 
 
-def build_api_tool_schema() -> tuple[str, dict]:
+def build_api_tool_schema(protocol: str = "") -> tuple[str, dict]:
+    imagifly = protocol == "imagifly"
+    extra = {}
+    if imagifly:
+        extra = {
+            "resolution_tier": {
+                "type": "string", "enum": list(IMAGIFLY_TIERS),
+                "description": "Resolution tier for supported Imagifly models. Omit to use the configured default.",
+            },
+            "steps": {
+                "anyOf": [
+                    {"type": "integer", "minimum": 1},
+                    {"type": "string", "enum": list(IMAGIFLY_STEPS)},
+                ],
+                "description": "Inference steps or a preset for supported models. Omit to use the configured default.",
+            },
+            "negative_prompt": {
+                "type": "string", "maxLength": NEGATIVE_PROMPT_MAX_LEN,
+                "description": "Things to avoid in the image. Omit to use the configured default.",
+            },
+        }
     return (
         "Generate or edit images with the configured image API. Use operation=reference for new images based on a reference "
         "or operation=edit when the user asks to change an existing image. "
         "AstrBot runs the job in the background and may use a configured backup on failure. "
-        "Check the completion result for image delivery.",
+        "The plugin delivers the generated image directly to the user. Never call send_message_to_user or any other sending tool to resend it.",
         {
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "minLength": 1, "description": "Describe the scene to draw."},
                 "aspect": _ASPECT,
                 "quality": {
-                    "type": "string", "enum": ["auto", "low", "medium", "high"],
+                    "type": "string", "enum": list(IMAGIFLY_QUALITIES) if imagifly else ["auto", "low", "medium", "high"],
                     "description": "Image rendering quality on supported APIs. Omit to use the configured default.",
                 },
+                **extra,
                 "count": _COUNT,
                 "operation": {
                     "type": "string", "enum": ["generate", "reference", "edit"], "default": "generate",
@@ -56,7 +80,7 @@ def build_image_tool_schema() -> tuple[str, dict]:
         "AstrBot runs the job in the background and may use a configured backup on failure. "
         "Use the configured defaults unless the user asks for specific settings. "
         "To look up current tuning options or allowed LoRA aliases, call with options_only=true and an empty prompt. "
-        "Check the completion result for image delivery.",
+        "The plugin delivers the generated image directly to the user. Never call send_message_to_user or any other sending tool to resend it.",
         {
             "type": "object",
             "properties": {

@@ -1,7 +1,8 @@
-"""Text-to-image requests for the four configurable protocols."""
+"""自定义绘图接口的请求、任务轮询和图片解析。"""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import json
@@ -13,11 +14,22 @@ from urllib.parse import urlsplit
 import aiohttp
 from PIL import Image
 
-from .constants import MAX_IMAGE_BYTES, SIZE_RE
+from .constants import MAX_IMAGE_BYTES, NEGATIVE_PROMPT_MAX_LEN, SIZE_RE
 from .image_result import ReferenceImage, download_image, validate_image
 from .ms_client import GenerateError
 from .param_utils import parse_aspect
-from .providers import GEMINI_RATIOS, QUALITY_PROTOCOLS, ImageProvider, valid_size
+from .provider_models import list_provider_models
+from .providers import (
+    GEMINI_RATIOS,
+    IMAGIFLY_MODELS_PATH,
+    IMAGIFLY_REFERENCE_BYTES,
+    MANUAL_MODEL,
+    QUALITY_PROTOCOLS,
+    ImageProvider,
+    imagifly_steps,
+    valid_quality,
+    valid_size,
+)
 
 _MAX_JSON_BYTES = 2 * MAX_IMAGE_BYTES
 _MARKDOWN_IMAGE = re.compile(r"!\[[^\]\n]*\]\((data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+|https?://[^\s)]+)\)")
@@ -29,6 +41,14 @@ _SERVICE_ERRORS = {
     "model_not_found", "model_not_supported", "model_not_available", "unsupported_model",
     "insufficient_quota", "rate_limit_exceeded", "upstream_error",
 }
+_IMAGIFLY_ERRORS = {
+    "INVALID_REQUEST": "Imagifly 请求格式无效。",
+    "INVALID_IMAGE_REQUEST": "请检查 Imagifly 模型、宽高比、分辨率、步数和参考图限制。",
+    "UNAUTHORIZED": "请检查 Imagifly API Key 和账号状态。",
+    "NOT_ENOUGH_CREDITS": "Imagifly 账号积分不足。",
+    "CONCURRENCY_LIMIT": "Imagifly 并发任务已达上限，请稍后再试。",
+    "GENERATION_NOT_FOUND": "Imagifly 未找到该任务，请检查平台任务记录。",
+}
 
 
 def _objects(value):
@@ -39,7 +59,11 @@ def _object(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _error(payload: dict, status: int) -> GenerateError:
+def _error(payload: dict, status: int, protocol: str = "") -> GenerateError:
+    if protocol == "imagifly" and isinstance(payload.get("error"), str):
+        hint = _IMAGIFLY_ERRORS.get(payload["error"])
+        if hint:
+            return GenerateError(hint, http_status=status, retryable=status == 429, public_message=hint)
     info = _object(payload.get("error"))
     codes = {str(info.get(key) or "").casefold() for key in ("code", "type", "status")}
     message = str(info.get("message") or "").casefold()
@@ -162,6 +186,7 @@ def _openai_size(provider: ImageProvider, size: str, aspect: str) -> tuple[str, 
 def _request(
     provider: ImageProvider, prompt: str, size: str, aspect: str = "", quality: str = "",
     *, reference_images: tuple[ReferenceImage, ...] = (), operation: str = "generate",
+    steps: int | str = "", negative_prompt: str = "",
 ) -> tuple[str, dict, dict | aiohttp.FormData]:
     base = provider.api_url
     model = provider.model
@@ -170,6 +195,19 @@ def _request(
     if version not in {"v1", "v1beta"}:
         base += "/v1beta" if protocol == "gemini" else "/v1"
     headers = {"Authorization": f"Bearer {provider.api_key}"}
+    if protocol == "imagifly":
+        options = {
+            "ratio": aspect, "resolutionTier": size, "quality": quality,
+            "steps": steps, "negativePrompt": negative_prompt,
+        }
+        request_body: dict = {"model": model, "prompt": prompt, **{k: v for k, v in options.items() if v}}
+        if reference_images:
+            if any(len(raw) > IMAGIFLY_REFERENCE_BYTES for raw, _ in reference_images):
+                raise ValueError("Imagifly 单张参考图不能超过 10 MiB。")
+            request_body["referenceImages"] = [
+                {"base64": base64.b64encode(raw).decode("ascii")} for raw, _ in reference_images
+            ]
+        return f"{base}/images/generations", headers, request_body
     encoded = [
         (mime, base64.b64encode(raw).decode("ascii"))
         for raw, mime in reference_images
@@ -240,52 +278,129 @@ def _request(
     }
 
 
+async def _read_json(response: aiohttp.ClientResponse, protocol: str) -> dict:
+    raw = bytearray()
+    limit = _MAX_JSON_BYTES if response.status < 400 else 64 * 1024
+    async for chunk in response.content.iter_chunked(64 * 1024):
+        raw.extend(chunk)
+        if len(raw) > limit:
+            break
+    if response.status >= 400:
+        payload = {}
+        with suppress(ValueError):
+            payload = _object(json.loads(raw))
+        raise _error(payload, response.status, protocol)
+    if response.status >= 300 or len(raw) > limit:
+        raise GenerateError("绘图接口返回了无效或过大的响应。", retryable=True)
+    try:
+        payload = _object(json.loads(raw))
+    except ValueError as exc:
+        raise GenerateError("绘图接口没有返回有效的 JSON。", retryable=True) from exc
+    if payload.get("error") or (protocol == "imagifly" and payload.get("ok") is False):
+        raise _error(payload, response.status, protocol)
+    return payload
+
+
+async def _check_imagifly_references(provider: ImageProvider, count: int) -> None:
+    if provider.models_path == MANUAL_MODEL:
+        return
+    try:
+        catalog = await list_provider_models(
+            provider.api_url, provider.api_key, provider.protocol, IMAGIFLY_MODELS_PATH,
+        )
+    except (ValueError, aiohttp.ClientError, TimeoutError):
+        # 目录不可用时仍允许手填模型，由服务端校验。
+        return
+    for item in catalog["items"]:
+        limit = item.get("reference_limit")
+        # 不支持参考图的模型由 Imagifly 自动切换，实际模型以 settings.model 为准。
+        if item["id"] == provider.model and limit and count > limit:
+            raise ValueError(f"当前 Imagifly 模型最多允许 {limit} 张参考图。")
+
+
+async def _imagifly_result(
+    session: aiohttp.ClientSession, url: str, headers: dict, payload: dict,
+) -> str:
+    generation = _object(payload.get("generation"))
+    task_id = generation.get("id")
+    if not isinstance(task_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", task_id):
+        raise GenerateError("Imagifly 未返回有效任务 ID，请检查任务记录。")
+    # 每次 POST 都会创建付费任务。轮询只读取已受理的任务。
+    delay = 3
+    while generation.get("status") == "generating":
+        await asyncio.sleep(delay)
+        try:
+            async with session.get(f"{url}/{task_id}", headers=headers, allow_redirects=False) as response:
+                result = await _read_json(response, "imagifly")
+        except (GenerateError, aiohttp.ClientError) as exc:
+            if isinstance(exc, GenerateError) and not (
+                exc.http_status == 429 or (exc.http_status or 0) >= 500
+            ):
+                raise
+            delay = min(delay * 2, 15)
+            continue
+        delay = 3
+        generation = _object(result.get("generation"))
+        if generation.get("id", task_id) != task_id:
+            raise GenerateError("Imagifly 返回的任务 ID 与提交结果不一致。")
+    if generation.get("status") == "failed":
+        failure = _error({"error": {"message": generation.get("error")}}, 200)
+        if failure.content_rejected:
+            raise failure
+        raise GenerateError("Imagifly 生成任务失败，请查看平台任务记录。", retryable=True)
+    if generation.get("status") == "success":
+        urls = generation.get("imageUrls")
+        if isinstance(urls, list) and urls and (link := _image_link(urls[0])) and link[0] == "url":
+            return link[1]
+    raise GenerateError("Imagifly 未返回有效的任务状态或图片链接。")
+
+
 async def generate_with_provider(
     provider: ImageProvider, prompt: str, size: str, aspect: str, timeout_seconds: int,
     *, quality: str = "", reference_images: tuple[ReferenceImage, ...] = (), operation: str = "generate",
+    steps: int | str = "", negative_prompt: str = "",
 ) -> tuple[tuple[bytes, str], dict]:
     protocol = provider.protocol
     size = size.strip().lower().replace("×", "x")
     ratio = ""
-    if protocol == "gemini":
+    if protocol == "imagifly":
+        ratio = "Auto" if aspect.lower() == "auto" else _requested_ratio(aspect or size) or provider.aspect
+        if size and not valid_size(protocol, size) and not _requested_ratio(size):
+            raise ValueError("Imagifly 分辨率档位必须是 1k 或 2k。")
+        size = size if valid_size(protocol, size) else provider.size.lower()
+        quality = quality or provider.quality
+        if quality and not valid_quality(protocol, quality):
+            raise ValueError("Imagifly 画质必须是 standard 或 high。")
+        steps = imagifly_steps(steps or provider.steps)
+        negative_prompt = negative_prompt.strip() or provider.negative_prompt
+        if len(negative_prompt) > NEGATIVE_PROMPT_MAX_LEN:
+            raise ValueError(f"负向提示词不能超过 {NEGATIVE_PROMPT_MAX_LEN} 字。")
+    elif protocol == "gemini":
         ratio = _requested_ratio(aspect or size) or provider.aspect or _requested_ratio(provider.size)
         configured_size = provider.size if valid_size(protocol, provider.size) else ""
         size = size.upper() if valid_size(protocol, size.upper()) else configured_size
     elif protocol in QUALITY_PROTOCOLS:
         size, ratio = _openai_size(provider, size, aspect)
+        quality = quality or provider.quality
     else:
         size = ""
-    quality = (quality or provider.quality) if protocol in QUALITY_PROTOCOLS else ""
+    if protocol not in QUALITY_PROTOCOLS and protocol != "imagifly":
+        quality = ""
     url, headers, body = _request(
         provider, prompt, size, ratio, quality, reference_images=reference_images, operation=operation,
+        steps=steps, negative_prompt=negative_prompt,
     )
     payload_args = {"data": body} if isinstance(body, aiohttp.FormData) else {"json": body}
     timeout = aiohttp.ClientTimeout(total=timeout_seconds, sock_connect=30)
-    async with (
-        aiohttp.ClientSession(timeout=timeout) as session,
-        session.post(url, headers=headers, allow_redirects=False, **payload_args) as response,
-    ):
-        raw = bytearray()
-        limit = _MAX_JSON_BYTES if response.status < 400 else 64 * 1024
-        async for chunk in response.content.iter_chunked(64 * 1024):
-            raw.extend(chunk)
-            if len(raw) > limit:
-                break
-        if response.status >= 400:
-            payload = {}
-            with suppress(ValueError):
-                payload = _object(json.loads(raw))
-            raise _error(payload, response.status)
-        if response.status >= 300 or len(raw) > limit:
-            raise GenerateError("绘图接口返回了无效或过大的响应。", retryable=True)
-        try:
-            payload = _object(json.loads(raw))
-        except ValueError as exc:
-            raise GenerateError("绘图接口没有返回有效的 JSON。", retryable=True) from exc
-
-    if payload.get("error"):
-        raise _error(payload, 200)
-    kind, value = _response_image(provider.protocol, payload)
+    async with asyncio.timeout(timeout_seconds), aiohttp.ClientSession(timeout=timeout) as session:
+        if protocol == "imagifly" and reference_images:
+            await _check_imagifly_references(provider, len(reference_images))
+        async with session.post(url, headers=headers, allow_redirects=False, **payload_args) as response:
+            payload = await _read_json(response, protocol)
+        if protocol == "imagifly":
+            kind, value = "url", await _imagifly_result(session, url, headers, payload)
+        else:
+            kind, value = _response_image(protocol, payload)
     try:
         if kind == "url":
             image = await download_image(value)
@@ -298,7 +413,15 @@ async def generate_with_provider(
             opened.verify()
     except (ValueError, binascii.Error, OSError, aiohttp.ClientError, Image.DecompressionBombError) as exc:
         raise GenerateError("绘图接口返回的图片无效或无法下载。", retryable=True) from exc
-    used = {"model": provider.model, "size": actual_size}
+    used: dict = {"model": provider.model, "size": actual_size}
+    if protocol == "imagifly":
+        settings = _object(payload.get("settings"))
+        if isinstance(settings.get("model"), str) and settings["model"]:
+            used["model"] = settings["model"]
+        if settings.get("steps", steps):
+            used["steps"] = settings.get("steps", steps)
+        if negative_prompt:
+            used["negative_prompt"] = negative_prompt
     if size:
         used["requested_size"] = size
     if ratio:

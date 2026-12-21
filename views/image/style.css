@@ -57,12 +57,39 @@ h1 { font-size: 20px; margin: 0 0 14px; font-weight: 600; }
 
 .history-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .history-header h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.history-toolbar, .history-actions { flex-wrap: wrap; }
+.history-actions, .history-actions label { display: flex; align-items: center; gap: 8px; }
+.history-actions { color: var(--muted); font-size: 13px; }
+.history-toolbar h2 { color: var(--text); }
+#history_page_size { width: auto; padding: 5px 8px; cursor: pointer; }
+.history-selection { margin-top: 12px; padding: 7px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--card); }
+.history-selection[hidden] { display: none; }
+.history-selection label, .history-check { cursor: pointer; }
+#history_delete_selected { margin-left: auto; }
+.history-selection button:disabled, #history_confirm button:disabled { opacity: .5; cursor: default; }
+.history-actions button.history-danger { color: var(--danger); }
+.history-actions button.history-danger:hover:not(:disabled) { border-color: var(--danger); }
+#history_confirm { width: min(400px, calc(100% - 24px)); padding: 20px; }
+#history_confirm h2 { margin: 0; font-size: 16px; }
+#history_confirm .history-actions { justify-content: end; margin-top: 20px; }
+#history_confirm_delete { background: #c52727; color: #fff; border-color: transparent; }
+#history_confirm_delete:hover { background: #ad1d1d; }
 .history-grid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 190px), 1fr));
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(max(180px, 18%), 1fr));
   gap: 12px; margin-top: 12px;
 }
+.history-tile { position: relative; min-width: 0; }
+.history-check, .history-remove {
+  position: absolute; top: 7px; display: grid; place-items: center; height: 30px; padding: 0 8px;
+  border-radius: 7px; border: 1px solid var(--border); background: var(--card); box-shadow: var(--shadow);
+}
+.history-check { left: 7px; width: 30px; padding: 0; }
+.history-check input, #history_all { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.history-remove { right: 7px; font: inherit; font-size: 12px; color: var(--danger); cursor: pointer; }
+.history-remove:hover { border-color: var(--danger); }
+.history-tile:has(:checked) .history-card { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); background: var(--accent-soft); }
 .history-card {
-  display: flex; flex-direction: column; min-width: 0; padding: 0; overflow: hidden;
+  display: flex; flex-direction: column; width: 100%; height: 100%; min-width: 0; padding: 0; overflow: hidden;
   border: 1px solid var(--border); border-radius: 8px; background: var(--card);
   color: var(--text); font: inherit; text-align: left; cursor: pointer;
 }
@@ -73,11 +100,14 @@ h1 { font-size: 20px; margin: 0 0 14px; font-weight: 600; }
 .history-card strong, .history-card small { display: block; }
 .history-card strong { font-size: 13px; }
 .history-card small { color: var(--muted); }
+.history-pages, #history_numbers { display: flex; align-items: center; gap: 6px; }
 .history-pages {
-  display: flex; justify-content: center; align-items: center; gap: 12px;
+  justify-content: center; flex-wrap: wrap;
   padding: 12px 0; color: var(--muted); font-size: 12px;
 }
 .history-pages button:disabled, #history_refresh:disabled { opacity: .5; cursor: default; }
+#history_numbers button { padding: 5px 6px; min-width: 32px; font-variant-numeric: tabular-nums; }
+#history_numbers button[aria-current] { opacity: 1; background: #4f46e5; color: white; border-color: transparent; }
 .history-dialog {
   width: min(920px, calc(100% - 24px)); max-height: calc(100% - 24px); overflow: auto;
   padding: 16px; border: 1px solid var(--border); border-radius: 12px;
@@ -102,6 +132,11 @@ h1 { font-size: 20px; margin: 0 0 14px; font-weight: 600; }
   .tabs { flex-wrap: wrap; }
   .tab { flex-basis: 45%; }
   .history-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .history-pages button.ghost { padding: 5px 7px; }
+  .history-pages, #history_numbers { gap: 4px; }
+  #history_numbers button { min-width: 28px; }
+  .history-toolbar { gap: 6px; }
+  .history-toolbar .history-actions { width: 100%; justify-content: space-between; }
 }
 
 .card {

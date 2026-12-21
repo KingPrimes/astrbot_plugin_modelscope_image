@@ -84,6 +84,12 @@
         "default": true,
         "hint": "开启后每次出图会在图片前附一行「尺寸｜步数｜CFG｜seed」，方便复现和排查。关掉则只发图片。"
     },
+    "llm_view_images": {
+        "description": "允许 LLM 查看生成图片",
+        "type": "bool",
+        "default": true,
+        "hint": "适用于魔搭和自定义 API 绘图工具。关闭后只向 LLM 返回文字结果，不附图片或图片链接。插件仍向用户发图并保存图片历史。"
+    },
     "timeout_seconds": {
         "description": "单次出图超时（秒）",
         "type": "int",

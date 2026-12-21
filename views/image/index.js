@@ -29,12 +29,18 @@
   let historyPages = 1;
   let historyLoading = false;
   let historyDetailRequest = 0;
+  const historySizeKey = 'astrbot_plugin_modelscope_image_history_size';
+  let historySize = 10;
+  let historyItems = [];
+  let pendingDeletion = [];
+  let deletingHistory = false;
   let providerRows = [];
   const collapsedProviders = new Set();
   let defaultProvider = 'modelscope';
   let providerProtocols = {};
   let providerLimit = 8;
   let apiProviders = [];
+  let apiProtocol;
   let defaultTimeoutSeconds = 280;
   let apiWorkbenchReady = false;
   let apiRestoring = false;
@@ -50,12 +56,17 @@
   let apiReferences = [];
   let referenceLimit = 4;
   let referenceMaxBytes = 20 * 1024 * 1024;
+  let imagiflyUrl = '';
+  let imagiflyReferenceMaxBytes = 10 * 1024 * 1024;
+  const imagiflyModels = '/v1/images/models';
   const ratios = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9'];
   const qualityLabels = { auto: '自动', low: '低', medium: '中', high: '高' };
+  const imagiflyQualityLabels = { standard: '标准', high: '高' };
+  const qualityLabel = (value) => qualityLabels[value] || imagiflyQualityLabels[value];
   const apiDraftFields = {
     provider_id: 'api_provider', prompt: 'api_prompt', size: 'api_size',
     aspect: 'api_aspect', quality: 'api_quality', timeout_seconds: 'api_timeout',
-    operation: 'api_operation',
+    operation: 'api_operation', steps: 'api_steps', negative_prompt: 'api_negative',
   };
 
   let sizePresets = [];
@@ -107,7 +118,9 @@
   }
 
   function renderHistory(items) {
-    const cards = items.map((item) => {
+    const cards = items.map((item, index) => {
+      const tile = document.createElement('article');
+      tile.className = 'history-tile';
       const card = document.createElement('button');
       card.type = 'button';
       card.className = 'history-card';
@@ -124,35 +137,129 @@
       caption.append(time, info);
       card.append(thumbnail, caption);
       card.addEventListener('click', () => openHistoryDetail(item.id));
-      return card;
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.value = item.id;
+      check.setAttribute('aria-label', '选择第 ' + (index + 1) + ' 张图片');
+      check.addEventListener('change', updateHistorySelection);
+      const label = document.createElement('label');
+      label.className = 'history-check';
+      label.append(check);
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'history-remove';
+      remove.textContent = '删除';
+      remove.setAttribute('aria-label', '删除第 ' + (index + 1) + ' 张图片');
+      remove.addEventListener('click', () => confirmHistoryDeletion([item.id]));
+      tile.append(card, label, remove);
+      return tile;
     });
     $('history_grid').replaceChildren(...cards);
   }
 
-  function updateHistoryControls() {
-    $('history_refresh').disabled = historyLoading;
-    $('history_prev').disabled = historyLoading || historyPage <= 1;
-    $('history_next').disabled = historyLoading || historyPage >= historyPages;
+  function selectedHistory() {
+    return Array.from($('history_grid').querySelectorAll('input:checked'), (box) => box.value);
   }
 
-  async function loadHistory(page) {
+  function updateHistorySelection() {
+    const count = selectedHistory().length;
+    $('history_all').checked = count > 0 && count === historyItems.length;
+    $('history_all').indeterminate = count > 0 && count < historyItems.length;
+    $('history_count').textContent = '已选 ' + count + ' 张';
+    $('history_delete_selected').disabled = historyLoading || !count;
+  }
+
+  function renderHistoryPages() {
+    $('history_numbers').replaceChildren(...Array.from({ length: historyPages }, (_, index) => {
+      const page = index + 1;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'ghost';
+      button.textContent = String(page);
+      button.setAttribute('aria-label', '第 ' + page + ' 页');
+      if (page === historyPage) button.setAttribute('aria-current', 'page');
+      button.addEventListener('click', () => loadHistory(page));
+      return button;
+    }));
+  }
+
+  function updateHistoryControls() {
+    $('history_refresh').disabled = historyLoading;
+    $('history_page_size').disabled = historyLoading;
+    $('history_all').disabled = historyLoading;
+    $('history_grid').inert = historyLoading;
+    for (const button of $('history_numbers').children) {
+      button.disabled = historyLoading || button.hasAttribute('aria-current');
+    }
+    $('history_prev').disabled = historyLoading || historyPage <= 1;
+    $('history_next').disabled = historyLoading || historyPage >= historyPages;
+    updateHistorySelection();
+  }
+
+  async function loadHistory(page, size = historySize, notice = '', kind = '') {
     if (historyLoading) return;
     historyLoading = true;
     updateHistoryControls();
     historyStatus('history_status', '正在读取图片历史…', 'busy');
     try {
-      const data = unwrap(await bridge.apiGet('page/history', { page }));
+      const data = unwrap(await bridge.apiGet('page/history', { page, page_size: size }));
+      historySize = data.page_size || size;
+      try { localStorage.setItem(historySizeKey, String(historySize)); } catch (_) {}
+      historyItems = data.items;
       renderHistory(data.items);
       historyPage = data.page;
       historyPages = data.pages;
+      renderHistoryPages();
       $('history_page').textContent = `第 ${historyPage} / ${historyPages} 页 · 共 ${data.total} 张`;
+      $('history_selection').hidden = !data.total;
       $('history_pages').hidden = data.total === 0;
-      historyStatus('history_status', data.total ? '' : '暂无历史图片。');
+      historyStatus('history_status', notice + (data.total ? '' : '暂无历史图片。'), kind);
     } catch (error) {
-      historyStatus('history_status', '读取图片历史失败：' + (error.message || '请重试'), 'err');
+      historyStatus('history_status', notice + '读取图片历史失败：' + (error.message || '请重试'), 'err');
     } finally {
       historyLoading = false;
+      $('history_page_size').value = String(historySize);
       updateHistoryControls();
+    }
+  }
+
+  function confirmHistoryDeletion(ids) {
+    if (!ids.length || historyLoading || deletingHistory) return;
+    pendingDeletion = ids;
+    $('history_confirm_title').textContent = '删除 ' + ids.length + ' 张历史图片？';
+    $('history_confirm_text').textContent = '将从共享历史中永久删除所选原图、缩略图和生成参数。此操作无法撤销。';
+    historyStatus('history_confirm_status', '');
+    $('history_confirm').showModal();
+  }
+
+  async function deleteHistory() {
+    if (!pendingDeletion.length || deletingHistory) return;
+    deletingHistory = true;
+    $('history_cancel').disabled = $('history_confirm_delete').disabled = true;
+    historyStatus('history_confirm_status', '正在删除…', 'busy');
+    try {
+      const data = unwrap(await bridge.apiPost('page/history/delete', { ids: pendingDeletion }));
+      const removed = new Set([...data.deleted, ...data.missing]);
+      $('history_confirm').close();
+      if ($('history_dialog').open && removed.size) $('history_dialog').close();
+      if (apiResultReference && removed.has(apiResultReference.id)) {
+        apiResultReference = { type: 'upload', data: apiResultReference.preview.split(',')[1],
+          preview: apiResultReference.preview, name: '当前生成结果' };
+      }
+      apiReferences = apiReferences.filter((item) => !removed.has(item.id));
+      renderApiReferences();
+      historyItems = historyItems.filter((item) => !removed.has(item.id));
+      renderHistory(historyItems);
+      let notice = `已删除 ${data.deleted.length} 张。`;
+      if (data.missing.length) notice += `${data.missing.length} 张已不存在。`;
+      if (data.failed.length) notice += `${data.failed.length} 张删除失败，请重试。`;
+      if ($('history_dialog').open) historyStatus('history_detail_status', notice, 'err');
+      await loadHistory(historyPage, historySize, notice, data.failed.length ? 'err' : 'ok');
+    } catch (error) {
+      historyStatus('history_confirm_status', error.message || '删除失败，请重试。', 'err');
+    } finally {
+      deletingHistory = false;
+      $('history_cancel').disabled = $('history_confirm_delete').disabled = false;
     }
   }
 
@@ -174,7 +281,7 @@
       ['尺寸', params.size],
       ['请求尺寸或比例', params.requested_size],
       ['请求宽高比', params.requested_aspect],
-      ['画质', qualityLabels[params.quality] || params.quality],
+      ['画质', qualityLabel(params.quality) || params.quality],
       ['采样步数', params.steps],
       ['引导系数（CFG）', params.guidance],
       ['随机种子', params.seed],
@@ -197,6 +304,7 @@
     const extension = data.mime === 'image/jpeg' ? 'jpg' : data.mime === 'image/webp' ? 'webp' : 'png';
     download.href = source;
     download.download = 'modelscope-' + data.id + '.' + extension;
+    $('history_delete').onclick = () => confirmHistoryDeletion([data.id]);
     $('history_reference').onclick = () => {
       if (!addApiReference({ type: 'history', id: data.id, preview: source, name: '历史图片' })) {
         historyStatus('history_detail_status', '参考图已达上限，请在 API 生图页移除一张后再试。', 'err');
@@ -443,6 +551,18 @@
       status.classList.toggle('err', error);
     }
 
+    function showCapabilities() {
+      if (profile.protocol !== 'imagifly' || !models.size) return;
+      const model = models.get(input.value);
+      const hints = [];
+      if (model?.tiers?.length) hints.push('分辨率 ' + model.tiers.join(' / '));
+      if (model?.supports_steps === false) hints.push('不支持设置步数');
+      if (model?.reference_limit != null) hints.push(model.reference_limit
+        ? '最多 ' + Math.min(referenceLimit, model.reference_limit) + ' 张参考图'
+        : '上传参考图时平台可能自动切换模型');
+      report(hints.join(' · '));
+    }
+
     function reset() {
       request += 1;
       nextPage = '';
@@ -475,17 +595,18 @@
           page_token: pageToken,
         }));
         if (sequence !== request || !fields.isConnected) return;
-        for (const item of data.items) models.set(item.id, item.label);
+        for (const item of data.items) models.set(item.id, item);
         const placeholder = new Option('请选择模型', '');
         placeholder.disabled = true;
         select.replaceChildren(placeholder, ...Array.from(models).sort(
           ([left], [right]) => left.localeCompare(right),
-        ).map(([id, label]) => new Option(label && label !== id ? label + ' · ' + id : id, id)));
+        ).map(([id, { label }]) => new Option(label && label !== id ? label + ' · ' + id : id, id)));
         select.value = models.has(input.value) ? input.value : '';
         nextPage = data.next_page_token === pageToken ? '' : data.next_page_token;
         results.hidden = models.size === 0;
         more.hidden = !nextPage;
         report(models.size ? '' : '暂无模型，可手动填写模型 ID。');
+        showCapabilities();
       } catch (error) {
         if (sequence === request) report(error.message || '获取模型失败，可手动填写模型 ID。', true);
       } finally {
@@ -497,8 +618,12 @@
     more.addEventListener('click', () => load(nextPage));
     select.addEventListener('change', () => {
       input.value = profile.model = select.value;
+      showCapabilities();
     });
-    input.addEventListener('input', () => { select.value = models.has(input.value) ? input.value : ''; });
+    input.addEventListener('input', () => {
+      select.value = models.has(input.value) ? input.value : '';
+      showCapabilities();
+    });
     reset();
     return reset;
   }
@@ -533,8 +658,9 @@
           else collapsedProviders.add(profile.id);
         });
         const modelsPath = fields.querySelector('[data-field="models_path"]');
-        const suggestedPath = () => profile.protocol === 'gemini' ? '/v1beta/models' : '/v1/models';
-        profile.models_path ||= suggestedPath();
+        const suggestedPath = (protocol) => protocol === 'imagifly' ? imagiflyModels
+          : protocol === 'gemini' ? '/v1beta/models' : '/v1/models';
+        profile.models_path ||= suggestedPath(profile.protocol);
         const resetModels = bindProviderModels(fields, profile);
         const protocol = fields.querySelector('[data-field="protocol"]');
         for (const [id, label] of Object.entries(providerProtocols)) {
@@ -544,16 +670,24 @@
           protocol.appendChild(option);
         }
         const size = fields.querySelector('[data-field="size"]');
-        addApiOptions(fields);
+        addApiOptions(fields, profile.protocol === 'imagifly');
         const syncFields = () => {
           const chat = profile.protocol === 'chat_completions';
           const gemini = profile.protocol === 'gemini';
+          const imagifly = profile.protocol === 'imagifly';
+          for (const field of fields.querySelectorAll('[data-imagifly]')) field.hidden = !imagifly;
+          for (const option of modelsPath.options) {
+            option.hidden = option.value !== 'manual' && (option.value === imagiflyModels) !== imagifly;
+            option.disabled = option.hidden;
+          }
           fields.querySelector('[data-size-field]').hidden = chat;
           fields.querySelector('[data-aspect-field]').hidden = chat;
           fields.querySelector('[data-quality-field]').hidden = chat || gemini;
           fields.querySelector('[data-image-model]').hidden = profile.protocol !== 'responses';
-          fields.querySelector('[data-size-label]').textContent = '默认尺寸（可选）';
-          size.placeholder = gemini ? '1K / 2K / 4K' : '1024x1024 / auto';
+          fields.querySelector('[data-size-label]').textContent = imagifly ? '默认分辨率档位（可选）' : '默认尺寸（可选）';
+          size.placeholder = imagifly ? '1k / 2k' : gemini ? '1K / 2K / 4K' : '1024x1024 / auto';
+          if (imagifly) size.setAttribute('list', 'imagifly_tiers');
+          else size.removeAttribute('list');
         };
         for (const input of fields.querySelectorAll('[data-field]')) {
           const key = input.dataset.field;
@@ -565,15 +699,17 @@
             profile[key] = input.value;
             if (key === 'name') { setTitle(); syncProviderSelect(); }
             if (key === 'protocol') {
-              const previousPath = previous === 'gemini' ? '/v1beta/models' : '/v1/models';
-              if (profile.models_path === previousPath) {
-                modelsPath.value = profile.models_path = suggestedPath();
+              const imagifly = profile.protocol === 'imagifly';
+              if (profile.models_path === suggestedPath(previous) || (imagifly && profile.models_path !== 'manual')) {
+                modelsPath.value = profile.models_path = suggestedPath(profile.protocol);
               }
-              profile.size = '';
-              size.value = '';
-              profile.aspect = profile.quality = '';
-              fields.querySelector('[data-field="aspect"]').value = '';
-              fields.querySelector('[data-field="quality"]').value = '';
+              if (imagifly && !profile.api_url.trim()) {
+                fields.querySelector('[data-field="api_url"]').value = profile.api_url = imagiflyUrl;
+              }
+              addApiOptions(fields, imagifly);
+              for (const field of ['size', 'aspect', 'quality', 'steps', 'negative_prompt']) {
+                fields.querySelector('[data-field="' + field + '"]').value = profile[field] = '';
+              }
               syncFields();
             }
             if (['api_url', 'api_key', 'protocol', 'models_path'].includes(key)) resetModels();
@@ -609,13 +745,13 @@
     renderProviders();
   }
 
-  function addApiOptions(root) {
+  function addApiOptions(root, imagifly) {
     root.querySelector('[data-aspect-options]').replaceChildren(
-      new Option('使用接口默认值', ''), ...ratios.map((ratio) => new Option(ratio, ratio)),
+      new Option('使用接口默认值', ''), ...(imagifly ? ['Auto', ...ratios] : ratios).map((ratio) => new Option(ratio, ratio)),
     );
     root.querySelector('[data-quality-options]').replaceChildren(
       new Option('使用接口默认值', ''),
-      ...Object.entries(qualityLabels).map(([value, label]) => new Option(label, value)),
+      ...Object.entries(imagifly ? imagiflyQualityLabels : qualityLabels).map(([value, label]) => new Option(label, value)),
     );
   }
 
@@ -638,9 +774,10 @@
       $('c_image_limit').max = c.max_images_limit ?? 10;
       referenceLimit = c.reference_image_limit ?? 4;
       referenceMaxBytes = c.reference_image_max_bytes ?? 20 * 1024 * 1024;
-      $('api_reference_limit').textContent =
-        `最多 ${referenceLimit} 张，每张不超过 ${referenceMaxBytes / 1024 / 1024} MiB。`;
+      imagiflyUrl = c.imagifly_url || '';
+      imagiflyReferenceMaxBytes = c.imagifly_reference_max_bytes ?? 10 * 1024 * 1024;
       $('c_show_params').checked = !!c.show_params;
+      $('c_llm_view_images').checked = c.llm_view_images ?? true;
       $('c_preset').value = c.model_preset || '';
       $('c_negative').value = c.default_negative_prompt || '';
       if (Array.isArray(c.provider_profiles)) {
@@ -707,6 +844,7 @@
         timeout_seconds: Number($('c_timeout').value),
         max_images_per_call: Number($('c_image_limit').value),
         show_params: $('c_show_params').checked,
+        llm_view_images: $('c_llm_view_images').checked,
       };
       const key = $('c_api_key').value.trim();
       if (key) body.api_key = key;
@@ -1084,10 +1222,31 @@
     syncApiFields();
   }
 
+  function currentApiProvider() {
+    return apiProviders.find((profile) => profile.id === $('api_provider').value);
+  }
+
+  function apiReferenceBytes() {
+    return currentApiProvider()?.protocol === 'imagifly' ? imagiflyReferenceMaxBytes : referenceMaxBytes;
+  }
+
   function syncApiFields() {
-    const provider = apiProviders.find((profile) => profile.id === $('api_provider').value);
+    const provider = currentApiProvider();
     const gemini = provider?.protocol === 'gemini';
     const chat = provider?.protocol === 'chat_completions';
+    const imagifly = provider?.protocol === 'imagifly';
+    if (apiProtocol !== provider?.protocol) {
+      apiProtocol = provider?.protocol;
+      addApiOptions($('api_form'), imagifly);
+      $('api_size').value = $('api_steps').value = $('api_negative').value = '';
+    }
+    $('api_steps_field').hidden = $('api_negative_field').hidden = !imagifly;
+    $('api_steps').placeholder = provider?.steps || '正整数或 low / standard / high';
+    $('api_negative').placeholder = provider?.negative_prompt || '留空使用接口默认值';
+    $('api_size_label').textContent = imagifly ? '分辨率档位' : '图像大小';
+    $('api_reference_limit').textContent =
+      `最多 ${referenceLimit} 张，每张不超过 ${apiReferenceBytes() / 1024 / 1024} MiB。`
+      + (imagifly ? '具体数量受模型限制，平台可能自动切换模型。' : '');
     $('api_model').textContent = provider?.model || '';
     $('api_fields').disabled = !apiWorkbenchReady || !provider;
     $('api_go').disabled = !apiWorkbenchReady || !provider || apiRunning;
@@ -1101,9 +1260,11 @@
     $('api_reference_fields').hidden = !useReferences;
     $('api_go').textContent = apiRunning ? '生成中…' : $('api_operation').value === 'edit' ? '修改图片' : '开始生图';
     $('api_edit_result').disabled = !provider || apiRunning;
-    const sizes = gemini ? ['1K', '2K', '4K'] : ['auto', '1024x1024', '1024x1536', '1536x1024'];
+    const sizes = imagifly ? ['1k', '2k'] : gemini ? ['1K', '2K', '4K'] : ['auto', '1024x1024', '1024x1536', '1536x1024'];
     $('api_sizes').replaceChildren(...sizes.map((size) => new Option(size, size)));
-    $('api_options_hint').textContent = !provider || chat ? '' : gemini
+    $('api_options_hint').textContent = !provider || chat ? '' : imagifly
+      ? '分辨率和步数取决于模型。步数可填正整数、low、standard 或 high。留空使用接口默认值。'
+      : gemini
       ? '尺寸档位和宽高比取决于所选 Gemini 模型。'
       : '填写尺寸时优先使用该尺寸。只选宽高比时按模型支持的尺寸生成。';
   }
@@ -1152,7 +1313,7 @@
       return;
     }
     for (const file of files) {
-      if (file.size > referenceMaxBytes || !['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      if (file.size > apiReferenceBytes() || !['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
         setMeta('api_reference_status', '请上传大小符合要求的 PNG、JPEG 或 WebP 图片。', 'err');
         return;
       }
@@ -1174,6 +1335,10 @@
   async function saveApiWorkbench(generate = false) {
     if (!apiWorkbenchReady || (generate && (apiRunning || !$('api_provider').value))) return;
     const draft = Object.fromEntries(Object.entries(apiDraftFields).map(([key, id]) => [key, $(id).value]));
+    if (currentApiProvider()?.protocol !== 'imagifly') {
+      delete draft.steps;
+      delete draft.negative_prompt;
+    }
     if (generate && !draft.prompt.trim()) return;
     const references = draft.operation === 'generate' ? [] : [...apiReferences];
     if (generate && draft.operation !== 'generate' && !references.length) {
@@ -1233,7 +1398,8 @@
       const params = result.params || {};
       $('api_params').textContent = [
         [params.provider, params.model].filter(Boolean).join(' · '),
-        [params.size, params.requested_aspect, qualityLabels[params.quality]].filter(Boolean).join(' · '),
+        [params.size, params.requested_aspect, qualityLabel(params.quality),
+          params.steps && '步数 ' + params.steps].filter(Boolean).join(' · '),
       ].filter(Boolean).join('\n');
       $('api_params').classList.remove('hidden');
       apiResultSummary = '完成 · ' + (result.bytes / 1024).toFixed(0) + ' KB · '
@@ -1288,15 +1454,18 @@
     if (apiWorkbenchReady || apiRestoring) return;
     apiRestoring = true;
     try {
-      addApiOptions($('api_form'));
       const data = unwrap(await bridge.apiGet('page/workbench', { workspace: 'api' }));
       apiRevision = data.revision || 0;
+      const savedProvider = apiProviders.find((profile) => profile.id === data.draft?.provider_id);
+      if (savedProvider) $('api_provider').value = savedProvider.id;
+      syncApiFields();
       for (const [key, id] of Object.entries(apiDraftFields)) {
+        if (key === 'provider_id' || (!savedProvider && key !== 'prompt')) continue;
         const value = data.draft?.[key];
         if (typeof value !== 'string') continue;
         if (key === 'operation') {
           if (!apiReferences.length && ['generate', 'reference', 'edit'].includes(value)) $(id).value = value;
-        } else if (key !== 'provider_id' || apiProviders.some((profile) => profile.id === value)) {
+        } else {
           $(id).value = value;
         }
       }
@@ -1315,7 +1484,7 @@
       $(id).addEventListener('input', () => {
         if (key === 'provider_id') {
           $('api_size').value = $('api_aspect').value = $('api_quality').value = '';
-          $('api_timeout').value = '';
+          $('api_timeout').value = $('api_steps').value = $('api_negative').value = '';
           syncApiFields();
         }
         if (key === 'operation') syncApiFields();
@@ -1374,6 +1543,23 @@
     $('save').addEventListener('click', saveConfig);
     $('provider_add').addEventListener('click', addProvider);
     $('provider_default').addEventListener('change', () => { defaultProvider = $('provider_default').value; });
+    try {
+      const savedSize = Number(localStorage.getItem(historySizeKey));
+      if ([10, 20, 30, 50].includes(savedSize)) historySize = savedSize;
+    } catch (_) {}
+    $('history_page_size').value = String(historySize);
+    $('history_page_size').addEventListener('change', () => loadHistory(1, Number($('history_page_size').value)));
+    $('history_all').addEventListener('change', () => {
+      for (const box of $('history_grid').querySelectorAll('input')) box.checked = $('history_all').checked;
+      updateHistorySelection();
+    });
+    $('history_delete_selected').addEventListener('click', () => confirmHistoryDeletion(selectedHistory()));
+    $('history_cancel').addEventListener('click', () => $('history_confirm').close());
+    $('history_confirm').addEventListener('cancel', (event) => {
+      if (deletingHistory) event.preventDefault();
+    });
+    $('history_confirm').addEventListener('close', () => { pendingDeletion = []; });
+    $('history_confirm_delete').addEventListener('click', deleteHistory);
     $('history_refresh').addEventListener('click', () => loadHistory(historyPage));
     $('history_prev').addEventListener('click', () => loadHistory(historyPage - 1));
     $('history_next').addEventListener('click', () => loadHistory(historyPage + 1));
@@ -1383,6 +1569,7 @@
       $('history_image').removeAttribute('src');
       $('history_download').removeAttribute('href');
       $('history_reference').onclick = null;
+      $('history_delete').onclick = null;
     });
     $('model_open').addEventListener('click', () => openModelPicker(false));
     $('lora_search').addEventListener('click', () => openModelPicker(true));
