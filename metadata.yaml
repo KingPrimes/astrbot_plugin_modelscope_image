@@ -1,7 +1,7 @@
 name: astrbot_plugin_modelscope_image
 display_name: 魔搭社区文生图
 desc: 接入魔搭、OpenAI、NewAPI 及 Gemini 文生图接口，支持多接口故障切换、绘图工作台和图片历史。
-version: v2.0.2
+version: v2.0.3
 author: KingPrimes
 repo: https://github.com/KingPrimes/astrbot_plugin_modelscope_image
 astrbot_version: ">=4.30.0"

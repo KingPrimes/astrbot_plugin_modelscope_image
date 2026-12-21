@@ -120,13 +120,17 @@ def read_models(config: dict, *, validate: bool = False) -> tuple[list[dict[str,
         raise ValueError("魔搭附加模型需要是数组。")
     rows: list[dict[str, str]] = []
     models: dict[str, ModelSettings] = {}
-    for item in [config, *extra]:
+    for index, item in enumerate([config, *extra]):
         if not isinstance(item, dict):
             raise ValueError("魔搭模型配置项必须是对象。")
         row = {key: str(item.get(key) or "").strip() for key in MODEL_FIELDS}
         if isinstance(item.get("model_preset"), dict):
             row["model_preset"] = json.dumps(item["model_preset"], ensure_ascii=False)
         model = row["model"]
+        if not model:
+            if index == 0:
+                raise ValueError("默认魔搭模型 ID 为空，请填写「作者/名称」或选择其他模型设为默认并移除空项。")
+            raise ValueError(f"第 {index + 1} 个魔搭模型 ID 为空，请填写「作者/名称」或移除该项。")
         if not MODEL_ID_RE.fullmatch(model):
             raise ValueError(f"魔搭模型 ID 必须是「作者/名称」格式：{model!r}")
         if model in models:

@@ -28,6 +28,7 @@ from .core.constants import (
     DEFAULT_STEPS,
     GENERATE_MAX_ATTEMPTS,
     LORA_MAX_PER_CALL,
+    LORA_WEIGHT_SUM,
     MAX_IMAGES_PER_CALL,
     MAX_REFERENCE_IMAGES,
     NEGATIVE_PROMPT_MAX_LEN,
@@ -95,7 +96,24 @@ class ModelScopeGenerateImageTool(FunctionTool[AstrAgentContext]):
                 "ok": False, "reason": "inactive_image_tool",
                 "instruction": f"Use the currently enabled image tool {active.name}.",
             })
+        # 旧对话可能仍带着已移除的查询参数，不能把查询误当成出图。
+        if kwargs.pop("options_only", False):
+            return json.dumps({
+                "ok": False, "reason": "unsupported_api_options",
+                "instruction": f"Use {tool_schema.OPTIONS_TOOL_NAME} for ModelScope settings."
+                if self.name == tool_schema.IMAGE_TOOL_NAME else "This tool only generates or edits images.",
+            })
         return await self.plugin.llm_modelscope_generate_image(context.context.event, **kwargs)
+
+
+@dataclass
+class ModelScopeOptionsTool(FunctionTool[AstrAgentContext]):
+    """当轮返回本地配置，不创建后台任务。"""
+
+    plugin: Any = None
+
+    async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> ToolExecResult:
+        return self.plugin.llm_modelscope_get_options(model=kwargs.get("model", ""))
 
 
 class ModelScopeImagePlugin(Star):
@@ -121,7 +139,12 @@ class ModelScopeImagePlugin(Star):
             name=tool_schema.API_IMAGE_TOOL_NAME,
             description=description, parameters=parameters, plugin=self, is_background_task=True,
         )
-        context.add_llm_tools(self._image_tool, self._api_image_tool)
+        description, parameters = tool_schema.build_options_tool_schema()
+        self._options_tool = ModelScopeOptionsTool(
+            name=tool_schema.OPTIONS_TOOL_NAME,
+            description=description, parameters=parameters, plugin=self, is_background_task=False,
+        )
+        context.add_llm_tools(self._image_tool, self._api_image_tool, self._options_tool)
 
         # 插件页面（配置 + 试画）的 API。注册失败不能拖累出图
         self._web_api: ImageWebApi | None = None
@@ -237,20 +260,17 @@ class ModelScopeImagePlugin(Star):
         for name in (tool_schema.IMAGE_TOOL_NAME, tool_schema.API_IMAGE_TOOL_NAME):
             if name != active.name:
                 req.func_tool.remove_tool(name)
+        if active.name != tool_schema.IMAGE_TOOL_NAME:
+            req.func_tool.remove_tool(tool_schema.OPTIONS_TOOL_NAME)
+        elif options := req.func_tool.get_tool(tool_schema.OPTIONS_TOOL_NAME):
+            options.is_background_task = False
+            options.description, options.parameters = tool_schema.build_options_tool_schema(list(self.models))
         tool = req.func_tool.get_tool(active.name)
         if tool is not None:
             tool.is_background_task = True
             # 只修改本次请求的工具描述，API 生图不读取魔搭白名单。
             if active.name == tool_schema.IMAGE_TOOL_NAME:
-                entries = self._load_lora_store().get("entries", [])
-                choices = [
-                    {
-                        "model": model.model, "note": model.note,
-                        "loras": [{"alias": e["alias"], "note": e.get("note", "")}
-                                  for e in usable_loras(entries, model.model)],
-                    }
-                    for model in self.models.values()
-                ]
+                choices = self._model_choices()
                 tool.description, tool.parameters = tool_schema.build_image_tool_schema(choices)
             else:
                 tool.description, tool.parameters = active.description, active.parameters
@@ -272,6 +292,27 @@ class ModelScopeImagePlugin(Star):
     def _usable_loras(self, model: str = "") -> list[dict]:
         """当前绘图模型可用的白名单条目（enabled 且 base_model 匹配）。"""
         return usable_loras(self._load_lora_store().get("entries", []), model or self.model)
+
+    @staticmethod
+    def _lora_options(entries: list[dict], *, weights: bool) -> list[dict]:
+        options = []
+        for entry in entries:
+            item = {"alias": entry["alias"], "note": entry.get("note", "")}
+            if weights:
+                item["default_weight"] = entry.get("default_weight") or LORA_WEIGHT_SUM
+            options.append(item)
+        return options
+
+    def _model_choices(self, *, weights: bool = False) -> list[dict]:
+        """每次读取一份白名单，工具描述与查询结果按相同规则分组。"""
+        entries = self._load_lora_store().get("entries", [])
+        return [
+            {
+                "model": model.model, "note": model.note,
+                "loras": self._lora_options(usable_loras(entries, model.model), weights=weights),
+            }
+            for model in self.models.values()
+        ]
 
     async def save_image_history(
         self, image_data: bytes | str, mime: str, source: str, prompt: str, params: dict,
@@ -569,6 +610,43 @@ class ModelScopeImagePlugin(Star):
         raise GenerateError("出图失败：重试次数用尽")
 
     # ================================================================ LLM 工具
+    def _unknown_model(self) -> str:
+        return json.dumps({
+            "ok": False, "reason": "unknown_model", "available_models": list(self.models),
+            "instruction": "Choose a configured model ID and use only its own LoRAs.",
+        }, ensure_ascii=False)
+
+    def llm_modelscope_get_options(self, model: str = "") -> str:
+        """不传模型时列出所有可选组合，指定模型时返回该模型的调参详情。"""
+        if self.active_provider.protocol != LEGACY_PROVIDER:
+            return json.dumps({"ok": False, "reason": "unsupported_api_options"})
+        if not isinstance(model, str) or (model and model not in self.models):
+            return self._unknown_model()
+        common = {
+            "ok": True,
+            "default_model": self.model,
+            "max_images_per_call": self.max_images_per_call,
+            "max_loras_per_call": LORA_MAX_PER_CALL,
+            "instruction": f"If the user requested an image, call {tool_schema.IMAGE_TOOL_NAME} "
+                           "with a non-empty prompt, the chosen model and optionally its own LoRA aliases.",
+        }
+        if not model:
+            return json.dumps({
+                **common, "status": "models", "available_models": self._model_choices(weights=True),
+            }, ensure_ascii=False)
+        selected = self.models[model]
+        return json.dumps({
+            **common, "status": "options",
+            "model": selected.model,
+            "model_note": selected.note,
+            "defaults": {"size": selected.size, "steps": selected.steps, "guidance": selected.guidance},
+            "ranges": {"steps": [selected.step_min, selected.step_max],
+                       "size": [selected.size_min, selected.size_max],
+                       "guidance": [selected.guid_min, selected.guid_max]},
+            "notes": selected.preset_notes,
+            "available_loras": self._lora_options(self._usable_loras(model), weights=True),
+        }, ensure_ascii=False)
+
     async def llm_modelscope_generate_image(
         self,
         event: AstrMessageEvent,
@@ -581,7 +659,6 @@ class ModelScopeImagePlugin(Star):
         lora_names: str = "",
         quality: str = "",
         count: int = 1,
-        options_only: bool = False,
         operation: str = "generate",
         reference_source: str = "auto",
         resolution_tier: str = "",
@@ -589,32 +666,11 @@ class ModelScopeImagePlugin(Star):
     ) -> ToolExecResult:
         """执行框架托管的后台出图，将结果交回框架通知用户。"""
         is_modelscope = self.active_provider.protocol == LEGACY_PROVIDER
-        if not is_modelscope and (model or options_only or lora_names):
+        if not is_modelscope and (model or lora_names):
             return json.dumps({"ok": False, "reason": "unsupported_api_options"})
         if is_modelscope and (not isinstance(model, str) or (model and model not in self.models)):
-            return json.dumps({
-                "ok": False, "reason": "unknown_model", "available_models": list(self.models),
-                "instruction": "Choose a configured model ID and use only its own LoRAs.",
-            }, ensure_ascii=False)
+            return self._unknown_model()
         selected = self.models[model or self.model]
-        if options_only:
-            return json.dumps({
-                "ok": True,
-                "status": "options",
-                "model": selected.model,
-                "model_note": selected.note,
-                "defaults": {"size": selected.size, "steps": selected.steps, "guidance": selected.guidance},
-                "ranges": {"steps": [selected.step_min, selected.step_max],
-                           "size": [selected.size_min, selected.size_max],
-                           "guidance": [selected.guid_min, selected.guid_max]},
-                "notes": selected.preset_notes,
-                "available_loras": [
-                    {key: entry.get(key) for key in ("alias", "note", "default_weight")}
-                    for entry in self._usable_loras(selected.model)
-                ],
-                "max_images_per_call": self.max_images_per_call,
-                "instruction": "If user requested an image, call this tool with a prompt and omit options_only.",
-            }, ensure_ascii=False)
         prompt = str(prompt or "").strip()
         if not prompt:
             return json.dumps(

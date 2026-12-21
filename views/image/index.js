@@ -780,6 +780,7 @@
 
   function renderModelEditor(index) {
     editingModel = index;
+    $('ms_status').classList.remove('meta', 'err');
     $('ms_edit').innerHTML = modelRows.map((row, i) =>
       '<option value="' + i + '">' + (i === 0 ? '默认 · ' : '') +
       escapeHtml(row.model || '待填写模型 ID') + '</option>').join('');
@@ -789,6 +790,19 @@
     $('ms_default').disabled = index === 0;
     $('ms_status').textContent = '共 ' + modelRows.length + ' 个模型 · 默认使用 ' + (modelRows[0].model || '待填写');
     for (const [key, id] of Object.entries(modelFields)) $(id).value = modelRows[index][key] || '';
+  }
+
+  function focusEmptyModel() {
+    const index = modelRows.findIndex(row => !row.model);
+    if (index < 0) return false;
+    if ($('modelscope_config').hidden) $('modelscope_toggle').click();
+    renderModelEditor(index);
+    const label = index === 0 ? '默认魔搭模型' : '第 ' + (index + 1) + ' 个魔搭模型';
+    const action = modelRows.length > 1 ? '，或移除该项' : '';
+    $('ms_status').textContent = label + ' ID 为空，请填写「作者/名称」' + action + '。';
+    $('ms_status').classList.add('meta', 'err');
+    $('c_model').focus();
+    return true;
   }
 
   function bindModelEditor() {
@@ -802,6 +816,7 @@
     });
     $('ms_add').addEventListener('click', () => {
       readModelEditor();
+      if (focusEmptyModel()) return;
       modelRows.push({ size: '1024x1024', steps_range: '1-50', size_range: '64-2048', guidance_range: '1-20' });
       renderModelEditor(modelRows.length - 1);
       $('c_model').focus();
@@ -930,6 +945,10 @@
     setMeta('cfg_meta', '保存中…');
     try {
       readModelEditor();
+      if (focusEmptyModel()) {
+        setMeta('cfg_meta', '保存失败：' + $('ms_status').textContent, 'err');
+        return;
+      }
       const body = {
         api_url: $('c_api_url').value.trim(),
         ...modelRows[0],

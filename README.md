@@ -60,6 +60,15 @@ OpenAI 兼容接口及 Gemini 可通过 `/v1/models` 或 `/v1beta/models` 获取
 
 在对话中描述想画的内容，例如「画两张坐在窗边的橘猫，用竖版构图和柔和的晨光」。默认接口是魔搭时，AI 使用 `llm_modelscope_generate_image`。默认接口是自定义 API 时，AI 使用 `llm_api_generate_image`，可传宽高比和接口支持的画质。两种工具都接受 `count`，不填写时生成 1 张，单次上限默认为 2 张，可在配置里设为 1 到 10 张。工具在 AstrBot 后台逐张生成，部分失败时返回已生成图片。`/stop`、`/reset` 的取消行为由框架管理。
 
+魔搭生效时，可以直接问 AI「有哪些模型？分别能用哪些 LoRA？」或「帮我查一下 Tongyi-MAI/Z-Image-Turbo 的推荐参数」。查询工具 `llm_modelscope_get_options` 在当前对话轮次返回本地配置，不会发起绘图或创建后台任务。普通出图请求可以直接调用绘图工具，无需先查询。
+
+| 查询参数 | 返回内容 |
+| --- | --- |
+| `{}` | 默认模型 ID 和全部已配置的魔搭模型。每个模型列出 ID、备注及已启用的 LoRA 短名、备注和默认权重。没有可用 LoRA 的模型也会列出。 |
+| `{"model":"Tongyi-MAI/Z-Image-Turbo"}` | 指定模型的备注、推荐尺寸、步数、CFG、允许范围、调参说明和可用 LoRA。模型须已在工作台保存。 |
+
+两种查询都会返回单次出图张数和 LoRA 数量上限。列表来自本地配置，查询时不会联网检查魔搭服务的可用性。
+
 工作台「配置」页顶部的「允许 LLM 查看生成图片」是魔搭和所有自定义 API 绘图工具共用的滑动开关。切换后点击「保存配置」生效。默认开启，当前对话模型需要支持图片输入并在 AstrBot 中启用图片能力，才能查看画面。
 
 关闭后，魔搭和自定义 API 绘图工具都只向 LLM 返回文字结果，不附生成图片或图片链接。插件仍向用户发送图片并保存历史。开关不影响用户主动上传的图片、参考图编辑、`/mdi` 命令或工作台预览，也不会移除已有对话中的图片。
@@ -138,7 +147,7 @@ OpenAI 兼容接口及 Gemini 可通过 `/v1/models` 或 `/v1beta/models` 获取
 
 页面资源位于 `views/image/`，由 `metadata.yaml` 声明为独立插件页面（`plugin_page`）。AstrBot 自动注入 `window.AstrBotPluginView`，页面等待 `bridge.ready()` 后再通过 Bridge 调用公开 Web API，无需自行加载 SDK。
 
-插件使用 AstrBot 的 `FunctionTool` 注册两个绘图工具，每次请求只保留当前生效接口对应的工具。魔搭工具首次就会按模型列出模型 ID、备注、已启用的 LoRA 风格短名和备注。AI 可在一次调用中填写 `model` 和可选的 `lora_names`，没有合适的 LoRA 时可以只选模型。插件会拒绝未配置的模型及不属于所选模型的风格。通过 `model` 和 `options_only=true` 仍可查询该模型的推荐参数和 LoRA 默认权重。API 绘图工具不提供魔搭模型列表或 LoRA 名单，即使魔搭是备用接口也一样。
+插件使用 AstrBot 的 `FunctionTool` 注册两个后台绘图工具和一个同步查询工具。每次请求只保留当前生效接口对应且已获授权的工具。魔搭绘图工具首次就会按模型列出模型 ID、备注、已启用的 LoRA 风格短名和备注。AI 可在一次调用中填写 `model` 和可选的 `lora_names`，没有合适的 LoRA 时可以只选模型。插件会拒绝未配置的模型及不属于所选模型的风格。原绘图工具的 `options_only` 参数已移除，查询请使用 `llm_modelscope_get_options`。自定义 API 生效时只提供 API 绘图工具，即使魔搭是备用接口也不会展示魔搭模型列表或 LoRA 名单。
 
 默认模型沿用原有配置字段，`model_note` 保存给 AI 的选型备注。`modelscope_models` 保存其他魔搭模型的 JSON 数组。每项使用 `model`、`model_note`、`size`、`steps_range`、`size_range`、`guidance_range`、`model_preset` 和 `default_negative_prompt`。备注会随工具描述发送给 LLM，请勿填写密钥。
 
