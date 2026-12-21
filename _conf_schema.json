@@ -37,10 +37,22 @@
         "obvious_hint": true
     },
     "model": {
-        "description": "绘图模型 ID",
+        "description": "默认魔搭绘图模型 ID",
         "type": "string",
         "default": "HingXuan/WAI-illustrious-SDXL-v17",
         "hint": "魔搭上的 AIGC 模型 ID，必须是「作者/名称」格式，例如 HingXuan/WAI-illustrious-SDXL-v17（格式不对插件会拒绝启动）。换模型后记得同步修改下面的「模型推荐参数」。"
+    },
+    "model_note": {
+        "description": "默认魔搭模型备注（给 LLM 选模型）",
+        "type": "text",
+        "default": "",
+        "hint": "说明模型擅长的画风、题材或使用场景。LLM 会同时看到各模型备注和对应的 LoRA。"
+    },
+    "modelscope_models": {
+        "description": "其他魔搭绘图模型",
+        "type": "text",
+        "default": "[]",
+        "hint": "推荐在工作台「配置」中添加和编辑。JSON 数组只保存默认模型以外的模型，各自设置备注和参数，共用魔搭接口地址和密钥。"
     },
     "size": {
         "description": "默认图片尺寸",

@@ -454,12 +454,17 @@
     try {
       const route = browsingLoras ? 'page/loras/search' : 'page/models';
       const params = { query: catalogQuery, page };
-      if (!browsingLoras) params.version = $('model_version').value;
+      if (browsingLoras) params.model = currentModel;
+      else params.version = $('model_version').value;
       const data = unwrap(await bridge.apiPost(route, params));
       if (!isCurrent()) return;
       const models = data.items || [];
       if (browsingLoras) {
-        if (catalogScope && catalogScope.model_id !== data.scope.model_id) selectedModel = null;
+        if (data.scope.model_id !== currentModel) {
+          selectedModel = catalogScope = null;
+          $('model_confirm').disabled = true;
+          throw new Error('绘图模型已更改，请刷新页面后重试。');
+        }
         catalogScope = data.scope;
         const labels = [catalogScope.model_id, catalogScope.family_name, catalogScope.version_name];
         $('model_scope').textContent = '跟随绘图模型 ' + [...new Set(labels.filter(Boolean))].join(' · ');
@@ -755,6 +760,116 @@
     );
   }
 
+  const modelFields = {
+    model: 'c_model', model_note: 'c_model_note', size: 'c_size',
+    steps_range: 'c_steps_range', size_range: 'c_size_range', guidance_range: 'c_guidance_range',
+    model_preset: 'c_preset', default_negative_prompt: 'c_negative',
+  };
+  let modelRows = [];
+  let editingModel = 0;
+  let savedModels = new Map();
+  let defaultModel = '';
+  let loraRequest = 0;
+  const loraDrafts = new Map();
+
+  function readModelEditor() {
+    const row = modelRows[editingModel];
+    if (!row) return;
+    for (const [key, id] of Object.entries(modelFields)) row[key] = $(id).value.trim();
+  }
+
+  function renderModelEditor(index) {
+    editingModel = index;
+    $('ms_edit').innerHTML = modelRows.map((row, i) =>
+      '<option value="' + i + '">' + (i === 0 ? '默认 · ' : '') +
+      escapeHtml(row.model || '待填写模型 ID') + '</option>').join('');
+    $('ms_edit').value = String(index);
+    $('ms_edit').disabled = $('ms_add').disabled = false;
+    $('ms_remove').disabled = modelRows.length === 1;
+    $('ms_default').disabled = index === 0;
+    $('ms_status').textContent = '共 ' + modelRows.length + ' 个模型 · 默认使用 ' + (modelRows[0].model || '待填写');
+    for (const [key, id] of Object.entries(modelFields)) $(id).value = modelRows[index][key] || '';
+  }
+
+  function bindModelEditor() {
+    $('ms_edit').addEventListener('change', () => {
+      readModelEditor();
+      renderModelEditor(Number($('ms_edit').value));
+    });
+    $('c_model').addEventListener('change', () => {
+      readModelEditor();
+      renderModelEditor(editingModel);
+    });
+    $('ms_add').addEventListener('click', () => {
+      readModelEditor();
+      modelRows.push({ size: '1024x1024', steps_range: '1-50', size_range: '64-2048', guidance_range: '1-20' });
+      renderModelEditor(modelRows.length - 1);
+      $('c_model').focus();
+    });
+    $('ms_default').addEventListener('click', () => {
+      readModelEditor();
+      modelRows.unshift(...modelRows.splice(editingModel, 1));
+      renderModelEditor(0);
+    });
+    $('ms_remove').addEventListener('click', () => {
+      if (modelRows.length <= 1) return;
+      modelRows.splice(editingModel, 1);
+      renderModelEditor(Math.min(editingModel, modelRows.length - 1));
+      $('ms_status').textContent = '保存配置后移除，已有 LoRA 白名单保留。默认模型为 ' + modelRows[0].model;
+    });
+    for (const id of ['test_model', 'lora_model']) {
+      $(id).addEventListener('change', async () => {
+        await selectModel($(id).value);
+        saveWorkbenchDraft();
+      });
+    }
+  }
+
+  function applyModelSettings(eff) {
+    if (Array.isArray(eff.step_range) && eff.step_range.length === 2) {
+      stepMin = eff.step_range[0];
+      stepMax = eff.step_range[1];
+    }
+    $('steps').min = stepMin;
+    $('steps').max = stepMax;
+    $('steps_hint').textContent = '（' + stepMin + '~' + stepMax + '）';
+
+    if (Array.isArray(eff.guidance_range) && eff.guidance_range.length === 2) {
+      guidMin = eff.guidance_range[0];
+      guidMax = eff.guidance_range[1];
+    }
+    $('guidance').min = guidMin;
+    $('guidance').max = guidMax;
+    $('guidance_hint').textContent = '（' + guidMin + '~' + guidMax + '）';
+
+    const defaultSize = eff.preset_size || eff.default_size || '832x1216';
+    $('size').placeholder = defaultSize;
+    sizePresets = eff.size_presets || [];
+    const sizeRange = Array.isArray(eff.size_range) ? ' · 单边 ' + eff.size_range.join('–') + ' px' : '';
+    $('size_hint').textContent = '留空使用配置尺寸 ' + defaultSize + sizeRange;
+    $('steps').placeholder = eff.preset_steps ?? 8;
+    $('guidance').placeholder = eff.preset_guidance ?? 1;
+    $('negative').placeholder = eff.negative_prompt || '留空使用配置中的默认负向提示词';
+    renderSizeChips();
+    syncParameterSliders();
+  }
+
+  async function selectModel(model) {
+    if (!savedModels.has(model)) return;
+    const changed = currentModel !== model;
+    if (changed && currentModel) {
+      if (savedModels.has(currentModel) && JSON.stringify(loraEntries) !== JSON.stringify(savedLoraEntries)) {
+        loraDrafts.set(currentModel, loraEntries);
+      }
+      for (const id of ['size', 'steps', 'guidance']) $(id).value = '';
+    }
+    const row = savedModels.get(model);
+    $('lora_model').value = $('test_model').value = model;
+    $('test_model_note').textContent = row.model_note;
+    applyModelSettings(row.effective);
+    if (changed || $('lora_save').disabled) await loadLoras(model);
+  }
+
   async function loadConfig() {
     try {
       const c = unwrap(await bridge.apiGet('page/config', {}));
@@ -763,11 +878,22 @@
       $('c_api_key').placeholder = c.has_key
         ? ('已配置 ' + (c.api_key_masked || '') + '，留空不改')
         : '还没配置，请填写';
-      $('c_model').value = c.model || '';
-      $('c_size').value = c.size || '';
-      $('c_steps_range').value = c.steps_range || '';
-      $('c_size_range').value = c.size_range || '';
-      $('c_guidance_range').value = c.guidance_range || '';
+      const previous = modelRows[editingModel]?.model;
+      const previousDefault = defaultModel;
+      defaultModel = c.model;
+      modelRows = [c, ...(c.modelscope_models || [])].map(row =>
+        Object.fromEntries(Object.keys(modelFields).map(key => [key, row[key] || ''])));
+      renderModelEditor(Math.max(0, modelRows.findIndex(row => row.model === previous)));
+      savedModels = new Map(modelRows.map(row => [row.model, {
+        model_note: row.model_note, effective: c.model_settings?.[row.model] || c.effective || {},
+      }]));
+      for (const key of loraDrafts.keys()) if (!savedModels.has(key)) loraDrafts.delete(key);
+      const choices = modelRows.map(({model}, i) => '<option value="' + escapeHtml(model) + '">' +
+        (i === 0 ? '默认 · ' : '') + escapeHtml(model) + '</option>').join('');
+      for (const id of ['test_model', 'lora_model']) {
+        $(id).innerHTML = choices;
+        $(id).disabled = !workbenchReady;
+      }
       $('c_timeout').value = c.timeout_seconds ?? 280;
       defaultTimeoutSeconds = c.timeout_seconds ?? 280;
       $('c_image_limit').value = c.max_images_per_call ?? 2;
@@ -778,8 +904,7 @@
       imagiflyReferenceMaxBytes = c.imagifly_reference_max_bytes ?? 10 * 1024 * 1024;
       $('c_show_params').checked = !!c.show_params;
       $('c_llm_view_images').checked = c.llm_view_images ?? true;
-      $('c_preset').value = c.model_preset || '';
-      $('c_negative').value = c.default_negative_prompt || '';
+      $('c_llm_view_images').disabled = false;
       if (Array.isArray(c.provider_profiles)) {
         apiProviders = c.provider_profiles;
         syncApiProviders(c.default_provider);
@@ -791,37 +916,9 @@
         renderProviders();
         $('provider_default').disabled = false;
       }
+      const keep = currentModel !== previousDefault && savedModels.has(currentModel);
+      await selectModel(keep ? currentModel : defaultModel);
       $('save').disabled = false;
-
-      const eff = c.effective || {};
-      setCurrentModel(eff.model || c.model || '');
-      renderTestLoraChips();
-      if (Array.isArray(eff.step_range) && eff.step_range.length === 2) {
-        stepMin = eff.step_range[0];
-        stepMax = eff.step_range[1];
-      }
-      $('steps').min = stepMin;
-      $('steps').max = stepMax;
-      $('steps_hint').textContent = '（' + stepMin + '~' + stepMax + '）';
-
-      if (Array.isArray(eff.guidance_range) && eff.guidance_range.length === 2) {
-        guidMin = eff.guidance_range[0];
-        guidMax = eff.guidance_range[1];
-      }
-      $('guidance').min = guidMin;
-      $('guidance').max = guidMax;
-      $('guidance_hint').textContent = '（' + guidMin + '~' + guidMax + '）';
-
-      const defaultSize = eff.preset_size || eff.default_size || '832x1216';
-      $('size').placeholder = defaultSize;
-      sizePresets = eff.size_presets || [];
-      const sizeRange = Array.isArray(eff.size_range) ? ' · 单边 ' + eff.size_range.join('–') + ' px' : '';
-      $('size_hint').textContent = '留空使用配置尺寸 ' + defaultSize + sizeRange;
-      $('steps').placeholder = eff.preset_steps ?? 8;
-      $('guidance').placeholder = eff.preset_guidance ?? 1;
-      $('negative').placeholder = eff.negative_prompt || '留空使用配置中的默认负向提示词';
-      renderSizeChips();
-      syncParameterSliders();
     } catch (e) {
       setMeta('cfg_meta', '读配置失败：' + e.message, 'err');
     }
@@ -832,15 +929,11 @@
     btn.disabled = true;
     setMeta('cfg_meta', '保存中…');
     try {
+      readModelEditor();
       const body = {
         api_url: $('c_api_url').value.trim(),
-        model: $('c_model').value.trim(),
-        size: $('c_size').value.trim(),
-        steps_range: $('c_steps_range').value.trim(),
-        size_range: $('c_size_range').value.trim(),
-        guidance_range: $('c_guidance_range').value.trim(),
-        model_preset: $('c_preset').value,
-        default_negative_prompt: $('c_negative').value.trim(),
+        ...modelRows[0],
+        modelscope_models: modelRows.slice(1),
         timeout_seconds: Number($('c_timeout').value),
         max_images_per_call: Number($('c_image_limit').value),
         show_params: $('c_show_params').checked,
@@ -854,8 +947,8 @@
         body.modelscope_position = providerRows.findIndex((row) => row.id === 'modelscope');
       }
 
-      const r = unwrap(await bridge.apiPost('page/config', body));
-      setMeta('cfg_meta', '已保存：' + (r.saved || []).join('、') + ' · 立即生效', 'ok');
+      unwrap(await bridge.apiPost('page/config', body));
+      setMeta('cfg_meta', '已保存配置，' + modelRows.length + ' 个魔搭模型可用。', 'ok');
       await loadConfig();
     } catch (e) {
       setMeta('cfg_meta', '保存失败：' + e.message, 'err');
@@ -870,14 +963,8 @@
   let savedLoraEntries = [];
   let loraMaxEntries = 10;
 
-  function setCurrentModel(model) {
-    currentModel = model;
-    $('lora_model').textContent = model || '（未知）';
-    $('test_model').textContent = model || '（未知）';
-  }
-
   function setLoraEntries(entries) {
-    savedLoraEntries = entries || [];
+    savedLoraEntries = (entries || []).filter((entry) => entry.base_model === currentModel);
     loraEntries = savedLoraEntries.map((entry) => ({ ...entry }));
     renderLoras();
     renderTestLoraChips();
@@ -894,18 +981,34 @@
     el.className = 'meta' + (kind ? ' ' + kind : '');
   }
 
-  async function loadLoras() {
+  async function loadLoras(model) {
+    const request = ++loraRequest;
+    currentModel = model;
+    selectedTestLoras = [];
+    setLoraEntries([]);
+    for (const id of ['lora_id', 'lora_alias', 'lora_note']) $(id).value = '';
+    $('lora_weight').value = '1.0';
+    $('lora_save').disabled = $('lora_add').disabled = $('lora_search').disabled = true;
+    setLoraMeta('正在读取当前模型的白名单…');
     try {
-      const d = unwrap(await bridge.apiGet('page/loras', {}));
+      const d = unwrap(await bridge.apiGet('page/loras', { model }));
+      if (request !== loraRequest) return;
+      if (d.model !== model) throw new Error('绘图模型已更改，请刷新页面。');
       loraMaxEntries = d.max_entries || loraMaxEntries;
-      setCurrentModel(d.model || '');
       setLoraEntries(d.entries);
+      if (loraDrafts.has(model)) {
+        loraEntries = loraDrafts.get(model);
+        loraDrafts.delete(model);
+        renderLoras();
+      }
+      $('lora_save').disabled = $('lora_add').disabled = $('lora_search').disabled = false;
       setLoraMeta(
-        '单次最多叠加 ' + d.max_per_call + ' 个｜白名单上限 ' + loraMaxEntries + ' 条',
+        (JSON.stringify(loraEntries) !== JSON.stringify(savedLoraEntries) ? '有未保存的修改 · ' : '') +
+        '单次最多叠加 ' + d.max_per_call + ' 个｜每个模型最多保存 ' + loraMaxEntries + ' 条',
         ''
       );
     } catch (e) {
-      setLoraMeta('读取失败：' + e.message, 'err');
+      if (request === loraRequest) setLoraMeta('读取失败：' + e.message, 'err');
     }
   }
 
@@ -917,7 +1020,7 @@
     }
     box.innerHTML = loraEntries.map((e) => `
       <div class="lora-row">
-        <input type="checkbox" ${e.enabled ? 'checked' : ''} data-field="enabled" title="启用/停用">
+        <input type="checkbox" ${e.enabled !== false ? 'checked' : ''} data-field="enabled" title="启用/停用">
         <input class="lora-f" value="${escapeHtml(e.alias || '')}" data-field="alias" title="风格短名">
         <input class="lora-f lora-id" value="${escapeHtml(e.model_id || '')}" data-field="model_id" title="Model-Id">
         <input type="number" class="lora-f-num" step="0.05" min="0.05" max="1" value="${escapeHtml(String(e.default_weight ?? 1))}" data-field="default_weight" title="默认权重">
@@ -947,7 +1050,7 @@
   function renderTestLoraChips() {
     const box = $('test_lora_chips');
     const hint = $('test_lora_hint');
-    const usable = savedLoraEntries.filter((e) => e.enabled && e.base_model === currentModel);
+    const usable = savedLoraEntries.filter((e) => e.enabled !== false && e.base_model === currentModel);
     selectedTestLoras = selectedTestLoras.filter((a) => usable.some((e) => e.alias === a));
 
     if (!usable.length) {
@@ -982,23 +1085,40 @@
   }
 
   async function saveLoras() {
+    const model = currentModel;
+    const request = ++loraRequest;
+    $('test_model').disabled = $('lora_model').disabled = true;
+    $('lora_save').disabled = $('lora_add').disabled = $('lora_search').disabled = true;
+    $('lora_list').inert = true;
     try {
-      const d = unwrap(await bridge.apiPost('page/loras', { entries: loraEntries }));
+      const d = unwrap(await bridge.apiPost('page/loras', { model, entries: loraEntries }));
+      if (request !== loraRequest) return;
       setLoraEntries(d.entries);
+      saveWorkbenchDraft();
       setLoraMeta('已保存 ' + loraEntries.length + ' 条', 'ok');
     } catch (e) {
-      setLoraMeta('保存失败：' + e.message, 'err');
+      if (request === loraRequest) setLoraMeta('保存失败：' + e.message, 'err');
+    } finally {
+      $('lora_list').inert = false;
+      if (request === loraRequest) {
+        $('test_model').disabled = $('lora_model').disabled = false;
+        $('lora_save').disabled = $('lora_add').disabled = $('lora_search').disabled = false;
+      }
     }
   }
 
   async function addLora() {
+    if (loraEntries.length >= loraMaxEntries) {
+      setLoraMeta('当前模型的白名单已满，最多 ' + loraMaxEntries + ' 条。', 'err');
+      return;
+    }
     const id = $('lora_id').value.trim();
     const alias = $('lora_alias').value.trim();
     if (!id || !alias) { setLoraMeta('Model-Id 和风格短名都要填', 'err'); return; }
     loraEntries.push({
       model_id: id,
       alias: alias,
-      base_model: '',
+      base_model: currentModel,
       default_weight: Number($('lora_weight').value || 1),
       note: $('lora_note').value.trim(),
       enabled: true,
@@ -1050,7 +1170,7 @@
   }
 
   function readWorkbenchDraft() {
-    const draft = { loras: [...selectedTestLoras] };
+    const draft = { model: currentModel, loras: [...selectedTestLoras] };
     for (const [key, id] of Object.entries(DRAFT_FIELDS)) draft[key] = $(id).value;
     return draft;
   }
@@ -1135,10 +1255,11 @@
       data = unwrap(await bridge.apiGet('page/workbench', {}));
       draftRevision = data.revision || 0;
       const draft = data.draft || {};
+      if (draft.model && savedModels.has(draft.model)) await selectModel(draft.model);
       for (const [key, id] of Object.entries(DRAFT_FIELDS)) {
         if (typeof draft[key] === 'string') $(id).value = draft[key];
       }
-      selectedTestLoras = Array.isArray(draft.loras) ? draft.loras : [];
+      selectedTestLoras = draft.model === currentModel && Array.isArray(draft.loras) ? draft.loras : [];
     } catch (e) {
       $('draft_status').textContent = '恢复工作台失败：' + e.message;
     }
@@ -1148,6 +1269,7 @@
     renderTestLoraChips();
     for (const id of ['prompt_fields', 'option_fields', 'lora_fields']) $(id).disabled = false;
     workbenchReady = true;
+    $('test_model').disabled = $('lora_model').disabled = !savedModels.size;
     renderWorkbenchState(data || {});
   }
 
@@ -1600,9 +1722,12 @@
         addCatalogLora(selectedModel, catalogScope.model_id);
       } else {
         $('c_model').value = selectedModel.model_id;
+        readModelEditor();
+        renderModelEditor(editingModel);
       }
       $('model_picker').close();
     });
+    bindModelEditor();
     bindWorkbenchFields();
     bindApiWorkbench();
     $('lora_save').addEventListener('click', saveLoras);
@@ -1623,10 +1748,9 @@
     }
     bridgeReady = true;
     if (activeTab === 'history') loadHistory(historyPage);
-    await Promise.all([loadConfig(), loadLoras()]);
+    await loadConfig();
     if (activeTab === 'api') await restoreApiWorkbench();
     $('model_open').disabled = false;
-    $('lora_search').disabled = false;
     await restoreWorkbench();
   }
 

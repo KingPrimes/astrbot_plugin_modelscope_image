@@ -142,6 +142,8 @@ def format_params(used: dict) -> str:
         f"{used['size']}｜{used['steps']} 步｜CFG {used['guidance']}"
         f"｜seed {used['seed']}"
     )
+    if used.get("model"):
+        line = f"{used['model']}｜{line}"
     if used.get("loras"):
         line += f"｜LoRA {'+'.join(used['loras'])}"
     return line + "\n"

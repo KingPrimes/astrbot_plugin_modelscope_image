@@ -40,12 +40,17 @@ def save_lora_store(path: Path, data: dict) -> None:
     tmp.replace(path)
 
 
+def model_loras(entries: list[dict], model: str) -> list[dict]:
+    """管理页需要显示本模型的全部条目，包括已停用的条目。"""
+    return [e for e in entries if isinstance(e, dict) and e.get("base_model") == model]
+
+
 def usable_loras(entries: list[dict], model: str) -> list[dict]:
-    """当前绘图模型可用的白名单条目（enabled 且 base_model 匹配）。"""
+    """只向绘图工具提供当前模型可用的条目。"""
     return [
         e
-        for e in entries
-        if e.get("enabled", True) and str(e.get("base_model", "")) == model
+        for e in model_loras(entries, model)
+        if e.get("enabled", True) and e.get("alias") and e.get("model_id")
     ]
 
 
@@ -70,11 +75,7 @@ def select_loras(
         return {}, []
 
     table: dict[str, dict] = {}
-    for e in entries:
-        if not e.get("enabled", True):
-            continue
-        if str(e.get("base_model", "")) != base_model:
-            continue
+    for e in usable_loras(entries, base_model):
         alias = str(e.get("alias", ""))
         mid = str(e.get("model_id", ""))
         table[alias] = e
@@ -157,11 +158,7 @@ def classify_lora_request(
         return [], [], []
 
     table: dict[str, dict] = {}
-    for e in entries:
-        if not e.get("enabled", True):
-            continue
-        if str(e.get("base_model", "")) != base_model:
-            continue
+    for e in usable_loras(entries, base_model):
         alias = str(e.get("alias", ""))
         mid = str(e.get("model_id", ""))
         table[alias] = e

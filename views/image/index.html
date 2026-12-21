@@ -61,11 +61,12 @@
     <div class="workbench-columns">
       <div>
         <section class="card workbench-card" aria-labelledby="draw_model_title">
-          <h2 id="draw_model_title">绘图接口</h2>
-          <div class="workbench-model">
-            <span>当前绘图模型</span>
-            <strong id="test_model">载入中…</strong>
-          </div>
+          <h2 id="draw_model_title">魔搭绘图模型</h2>
+          <label class="field workbench-model">
+            <span>本次使用的模型</span>
+            <select id="test_model" disabled></select>
+            <span id="test_model_note"></span>
+          </label>
           <fieldset class="workbench-fields workbench-loras" id="lora_fields" data-modelscope-option disabled>
             <legend>LoRA</legend>
             <div class="chips" id="test_lora_chips"></div>
@@ -235,6 +236,14 @@
 
   <!-- 配置 -->
   <section class="panel" data-panel="config">
+    <label class="card llm-visibility" for="c_llm_view_images">
+      <span class="llm-visibility-copy">
+        <strong id="llm_visibility_title">允许 LLM 查看生成图片</strong>
+        <span id="llm_visibility_hint">适用于魔搭和所有自定义 API 绘图工具。关闭后，LLM 只收到文字，图片仍会发送给用户并保存到历史。</span>
+      </span>
+      <input id="c_llm_view_images" type="checkbox" role="switch" checked disabled
+             aria-labelledby="llm_visibility_title" aria-describedby="llm_visibility_hint">
+    </label>
     <section class="provider-settings" aria-labelledby="provider_title">
       <div class="provider-header">
         <h2 id="provider_title"><button type="button" class="config-toggle" id="provider_toggle" aria-expanded="true" aria-controls="provider_config">绘图接口</button></h2>
@@ -263,6 +272,17 @@
           <input id="c_api_key" type="password" autocomplete="new-password" placeholder="点击后输入新密钥">
         </label>
 
+        <div class="full ms-model-editor">
+          <h3>魔搭绘图模型</h3>
+          <p class="hint-inline">共用上方的接口和密钥。选择要编辑的模型，修改后点击「保存配置」一起生效。</p>
+          <div class="ms-model-actions">
+            <select id="ms_edit" aria-label="编辑魔搭模型" disabled></select>
+            <button type="button" class="action-button" id="ms_add" disabled>添加模型</button>
+            <button type="button" class="ghost" id="ms_default" disabled>设为默认</button>
+            <button type="button" class="ghost" id="ms_remove" disabled>移除</button>
+          </div>
+          <p class="hint-inline" id="ms_status" role="status"></p>
+        </div>
         <div class="field full">
           <label class="model-label" for="c_model">绘图模型 ID</label>
           <div class="model-field">
@@ -271,6 +291,11 @@
           </div>
         </div>
 
+        <label class="field full">
+          <span>模型备注 <em>给 LLM 选择模型时参考</em></span>
+          <textarea id="c_model_note" rows="2" placeholder="例如：擅长日系插画和角色立绘，适合动漫头像。写实摄影请选其他模型。"></textarea>
+          <div class="hint-inline">AI 会同时看到各模型的备注和已启用的 LoRA，可按画面需求选择模型，也可以不使用 LoRA。</div>
+        </label>
         <label class="field">
           <span>默认尺寸</span>
           <input id="c_size" placeholder="832x1216">
@@ -291,6 +316,17 @@
           <input id="c_guidance_range" placeholder="1-20">
         </label>
 
+        <label class="field full">
+          <span>模型推荐参数 <em>JSON 或纯文本，AI 可按需读取</em></span>
+          <textarea id="c_preset" class="tall" placeholder='{"steps": 8, "guidance": 1, "size": "832x1216", "notes": "..."}'></textarea>
+          <div class="hint-inline">JSON 写法能被解析出兜底值；notes 字段是给 AI 看的说明</div>
+        </label>
+
+        <label class="field full">
+          <span>默认负向提示词 <em>推荐参数里没写 negative_prompt 时用这个</em></span>
+          <textarea id="c_negative" placeholder="lowres, bad anatomy, bad hands, ..."></textarea>
+        </label>
+        <h3 class="full ms-common">通用设置</h3>
         <label class="field">
           <span>默认出图超时（秒）</span>
           <input id="c_timeout" type="number" min="30" max="3600" step="10">
@@ -307,24 +343,6 @@
             <span>出图时先发一行「尺寸｜步数｜CFG｜seed」</span>
           </div>
         </label>
-        <label class="field">
-          <span>允许 LLM 查看生成图片</span>
-          <div class="switch">
-            <input id="c_llm_view_images" type="checkbox" checked>
-            <span>关闭后仅向 LLM 返回文字，仍向用户发图并保存历史</span>
-          </div>
-        </label>
-
-        <label class="field full">
-          <span>模型推荐参数 <em>JSON 或纯文本，AI 可按需读取</em></span>
-          <textarea id="c_preset" class="tall" placeholder='{"steps": 8, "guidance": 1, "size": "832x1216", "notes": "..."}'></textarea>
-          <div class="hint-inline">JSON 写法能被解析出兜底值；notes 字段是给 AI 看的说明</div>
-        </label>
-
-        <label class="field full">
-          <span>默认负向提示词 <em>推荐参数里没写 negative_prompt 时用这个</em></span>
-          <textarea id="c_negative" placeholder="lowres, bad anatomy, bad hands, ..."></textarea>
-        </label>
       </div>
     </div>
   </section>
@@ -332,8 +350,11 @@
   <!-- LoRA 白名单 -->
   <section class="panel" data-panel="lora">
     <div class="card">
-      <h2>LoRA 白名单 <button type="button" class="action-button" id="lora_save">保存白名单</button></h2>
-      <p class="hint-inline">当前绘图模型 <strong id="lora_model"></strong></p>
+      <h2>LoRA 白名单 <button type="button" class="action-button" id="lora_save" disabled>保存白名单</button></h2>
+      <label class="field">
+        <span>魔搭绘图模型 <em>与「魔搭生图」同步选择，白名单按模型单独保存</em></span>
+        <select id="lora_model" disabled></select>
+      </label>
       <div class="meta" id="lora_meta"></div>
       <div id="lora_list"></div>
 
@@ -350,8 +371,8 @@
         </div>
         <div class="row-inline lora-actions">
           <button type="button" class="action-button" id="lora_search" aria-haspopup="dialog" disabled>选择 LoRA</button>
-          <button class="ghost" id="lora_add">添加到列表</button>
-          <span class="hint-inline">单张图最多叠加 3 个；多选权重自动归一化；白名单外的 LoRA 对 AI 不可见</span>
+          <button class="ghost" id="lora_add" disabled>添加到列表</button>
+          <span class="hint-inline">单张图最多叠加 3 个，权重自动归一化。仅魔搭绘图工具会向 AI 展示当前模型已启用的风格。</span>
         </div>
       </div>
     </div>

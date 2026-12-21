@@ -5,7 +5,7 @@
 前端   window.AstrBotPluginView 这个 Bridge
 
 本插件不在运行期读 self.config，而是在 __init__ 里把配置**解析成实例属性**
-（self.model / self.step_min / self.p_steps ...）。所以保存配置后必须重新调
+（self.model / self.models 等）。所以保存配置后必须重新调
 一次 _load_config()，否则新值不生效。
 """
 
@@ -36,6 +36,7 @@ from .constants import (
 )
 from .image_history import HISTORY_PAGE_SIZE
 from .image_result import ReferenceImage, download_image, validate_reference_image
+from .lora_store import model_loras
 from .model_catalog import (
     CATALOG_PAGE_SIZE,
     CATALOG_URL,
@@ -45,7 +46,7 @@ from .model_catalog import (
     model_id,
     search_catalog,
 )
-from .param_utils import workbench_size_presets
+from .modelscope_models import MODEL_FIELDS, read_models
 from .provider_models import list_provider_models
 from .providers import (
     DEFAULT_MODELSCOPE_URL,
@@ -139,6 +140,7 @@ class ImageWebApi:
     _EDITABLE: dict[str, type] = {
         "api_url": str,
         "model": str,
+        "model_note": str,
         "size": str,
         "steps_range": str,
         "size_range": str,
@@ -219,7 +221,7 @@ class ImageWebApi:
             f"{PAGE_API_PREFIX}/loras",
             self.save_loras,
             ["POST"],
-            "文生图页面：全量保存 LoRA 白名单",
+            "文生图页面：保存当前模型的 LoRA 白名单",
         )
         register(
             f"{PAGE_API_PREFIX}/loras/search",
@@ -320,7 +322,9 @@ class ImageWebApi:
         scope_field = "version"
         try:
             if model_type == "LoRA":
-                active_model = self.plugin.model
+                active_model = data.get("model", self.plugin.model)
+                if not isinstance(active_model, str) or active_model not in self.plugin.models:
+                    return _err("请选择已保存的魔搭模型。")
                 scope = await self._get_lora_scope(active_model)
                 if not scope:
                     return _err("魔搭目录未提供当前主模型的系列信息，可手动添加 LoRA。")
@@ -341,7 +345,7 @@ class ImageWebApi:
         items = [card for record in models if (card := image_model_card(record, model_type))]
         result = {"items": items, "has_more": has_more}
         if scope:
-            if scope["model_id"] != self.plugin.model:
+            if scope["model_id"] not in self.plugin.models:
                 return _err("当前绘图主模型已更改，请重新打开 LoRA 选择。")
             result.update(
                 items=[card for card in items if card[scope_field] == scope[scope_field]],
@@ -386,31 +390,17 @@ class ImageWebApi:
                 "api_url": str(cfg.get("api_url") or ""),
                 "api_key_masked": _mask_key(key),
                 "has_key": bool(key),
-                "model": str(cfg.get("model") or ""),
-                "size": str(cfg.get("size") or ""),
-                "steps_range": str(cfg.get("steps_range") or ""),
-                "size_range": str(cfg.get("size_range") or ""),
-                "guidance_range": str(cfg.get("guidance_range") or ""),
-                "model_preset": str(cfg.get("model_preset") or ""),
-                "default_negative_prompt": str(cfg.get("default_negative_prompt") or ""),
+                **p.model_rows[0],
+                "modelscope_models": p.model_rows[1:],
+                "model_settings": {key: value.workbench_settings() for key, value in p.models.items()},
                 "timeout_seconds": int(cfg.get("timeout_seconds") or 280),
                 "show_params": bool(cfg.get("show_params", True)),
                 "llm_view_images": p.llm_view_images,
                 # 解析后的实际生效值，方便对照
                 "effective": {
-                    "model": p.model,
+                    **p.models[p.model].workbench_settings(),
                     "provider": {"id": active.id, "name": active.name, "model": active.model,
                                  "protocol": active.protocol, "size": active.size},
-                    "default_size": p.default_size,
-                    "preset_size": p.p_size,
-                    "preset_steps": p.p_steps,
-                    "step_range": [p.step_min, p.step_max],
-                    "size_range": [p.size_min, p.size_max],
-                    "size_presets": workbench_size_presets(p.p_size, p.size_min, p.size_max),
-                    "preset_guidance": p.p_guidance,
-                    "guidance_range": [p.guid_min, p.guid_max],
-                    "negative_len": len(p.p_negative),
-                    "negative_prompt": p.p_negative,
                 },
             }
         )
@@ -453,8 +443,12 @@ class ImageWebApi:
             updated["api_key"] = new_key
 
         try:
-            if "model" in updated and not MODEL_ID_RE.fullmatch(updated["model"]):
-                raise ValueError("魔搭模型 ID 必须是「作者/名称」格式。")
+            if "modelscope_models" in data:
+                updated["modelscope_models"] = data["modelscope_models"]
+            if "modelscope_models" in updated or any(key in updated for key in MODEL_FIELDS):
+                rows, _ = read_models({**p.config, **updated}, validate=True)
+                if "modelscope_models" in updated:
+                    updated["modelscope_models"] = json.dumps(rows[1:], ensure_ascii=False, indent=2)
             if "api_url" in updated:
                 old_url = http_base_url(p.api_url)
                 updated["api_url"] = http_base_url(updated["api_url"] or DEFAULT_MODELSCOPE_URL)
@@ -513,7 +507,10 @@ class ImageWebApi:
         state = self._workbenches.get((username, workspace))
         if state is None:
             return _ok({"draft": {}, "revision": 0, "job": None})
-        payload = {"draft": state.draft, "revision": state.revision, "job": state.job}
+        draft = state.draft
+        if workspace == LEGACY_PROVIDER and draft and draft.get("model") not in self.plugin.models:
+            draft = {"prompt": draft.get("prompt", ""), "loras": [], "model": self.plugin.model}
+        payload = {"draft": draft, "revision": state.revision, "job": state.job}
         if state.result and str(state.result["id"]) != request.query.get("result_id"):
             payload["result"] = state.result
         return _ok(payload)
@@ -534,6 +531,13 @@ class ImageWebApi:
         workspace = data.get("workspace", "") or LEGACY_PROVIDER
         if workspace not in (LEGACY_PROVIDER, "api"):
             return _err("工作台类型无效")
+        if workspace == LEGACY_PROVIDER:
+            model = data["draft"].get("model", self.plugin.model)
+            if not isinstance(model, str) or model not in self.plugin.models:
+                return _err("绘图模型已更改，请刷新工作台后重新选择模型。")
+            draft["model"] = model
+        else:
+            draft["loras"] = []
         state = self._workbenches.setdefault((username, workspace), _Workbench())
         if revision > state.revision:
             state.draft = draft
@@ -664,6 +668,11 @@ class ImageWebApi:
             provider_id = overrides.get("provider_id")
             provider = (next((item for item in p.providers if item.id == provider_id), None)
                         if provider_id else p.active_provider)
+            if provider_id == LEGACY_PROVIDER or (not provider_id and p.active_provider.protocol == LEGACY_PROVIDER):
+                model = data.get("model", p.model)
+                if not isinstance(model, str) or model not in p.models:
+                    return _err("请选择已保存的魔搭模型。")
+                overrides["modelscope_model"] = model
             steps = (imagifly_steps(data.get("steps", "")) if provider and provider.protocol == "imagifly"
                      else _int(data.get("steps"), 0))
             generated, used = await p._generate(
@@ -767,40 +776,46 @@ class ImageWebApi:
 
     async def get_loras(self) -> dict:
         p = self.plugin
+        model = request.query.get("model", p.model)
+        if not isinstance(model, str) or model not in p.models:
+            return _err("请选择已保存的魔搭模型。")
         store = p._load_lora_store()
         return _ok(
             {
-                "model": p.model,
+                "model": model,
                 "max_entries": LORA_MAX_ENTRIES,
                 "max_per_call": LORA_MAX_PER_CALL,
-                "entries": store.get("entries", []),
+                "entries": model_loras(store.get("entries", []), model),
             }
         )
 
     async def save_loras(self) -> dict:
         p = self.plugin
         data = await request.json(default={}) or {}
+        model = data.get("model") if isinstance(data, dict) else None
+        if not isinstance(model, str) or model not in p.models:
+            return _err("绘图模型已更改，请刷新页面后再保存白名单。")
         entries = data.get("entries")
         if not isinstance(entries, list):
             return _err("entries 必须是数组")
         if len(entries) > LORA_MAX_ENTRIES:
-            return _err(f"白名单最多 {LORA_MAX_ENTRIES} 条")
+            return _err(f"每个模型的白名单最多 {LORA_MAX_ENTRIES} 条")
 
-        seen_alias: set[str] = set()
-        seen_id: set[str] = set()
+        seen: set[str] = set()
         cleaned: list[dict] = []
         for e in entries:
             if not isinstance(e, dict):
                 return _err("entries 项必须是对象")
             model_id = str(e.get("model_id") or "").strip()
-            alias = str(e.get("alias") or "").strip()
-            base = str(
-                e.get("base_model") or self.plugin.model or ""
-            ).strip()
+            alias = str(e.get("alias") or "").strip()[:16].rstrip()
+            if e.get("base_model") and e["base_model"] != model:
+                return _err("白名单包含其他绘图模型的 LoRA，请刷新页面后重试。")
             if not MODEL_ID_RE.match(model_id):
                 return _err(f"LoRA Model-Id 格式不合法（应为 作者/名称）：{model_id!r}")
             if not alias:
                 return _err(f"{model_id} 缺少 alias（给 AI 看的风格短名）")
+            if "," in alias or "，" in alias:
+                return _err("LoRA 风格短名不能包含逗号，多个风格以逗号分隔。")
             try:
                 weight = float(e.get("default_weight", 1.0))
             except (TypeError, ValueError):
@@ -809,25 +824,27 @@ class ImageWebApi:
 
             alias_l = alias.lower()
             id_l = model_id.lower()
-            if alias_l in seen_alias or id_l in seen_id or alias_l == id_l:
+            if alias_l in seen or id_l in seen or alias_l == id_l:
                 return _err(f"alias 或 Model-Id 重复：{alias} / {model_id}")
-            seen_alias.add(alias_l)
-            seen_id.add(id_l)
+            seen.update((alias_l, id_l))
 
             cleaned.append(
                 {
                     "model_id": model_id,
-                    "alias": alias[:16],
-                    "base_model": base,
+                    "alias": alias,
+                    "base_model": model,
                     "default_weight": weight,
                     "note": str(e.get("note") or "")[:50],
                     "enabled": bool(e.get("enabled", True)),
                 }
             )
 
-        p._save_lora_store({"version": 1, "entries": cleaned})
+        # 沿用原有文件格式。即使清空当前模型，也要保留其他模型的全部设置。
+        store = p._load_lora_store()
+        others = [e for e in store["entries"] if not isinstance(e, dict) or e.get("base_model") != model]
+        p._save_lora_store({**store, "entries": others + cleaned})
 
         logger.info(
-            "LoRA 白名单已保存：%d 条（模型 %s）", len(cleaned), p.model
+            "LoRA 白名单已保存：%d 条（模型 %s）", len(cleaned), model
         )
-        return _ok({"entries": cleaned})
+        return _ok({"model": model, "entries": cleaned})

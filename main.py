@@ -27,21 +27,14 @@ from .core.constants import (
     DEFAULT_IMAGES_PER_CALL_LIMIT,
     DEFAULT_STEPS,
     GENERATE_MAX_ATTEMPTS,
-    GUID_MAX,
-    GUID_MIN,
     LORA_MAX_PER_CALL,
     MAX_IMAGES_PER_CALL,
     MAX_REFERENCE_IMAGES,
-    MODEL_ID_RE,
     NEGATIVE_PROMPT_MAX_LEN,
     PROMPT_MAX_LEN,
     RETRY_DELAY,
     RETRY_MIN_REMAINING,
     SEED_MAX,
-    SIZE_MAX,
-    SIZE_MIN,
-    STEP_MAX,
-    STEP_MIN,
 )
 from .core.image_history import ImageHistory
 from .core.image_result import (
@@ -59,14 +52,13 @@ from .core.lora_store import (
     select_loras,
     usable_loras,
 )
+from .core.modelscope_models import ModelSettings, read_models
 from .core.ms_client import GenerateError, describe_draw_failure, submit_and_wait
 from .core.param_utils import (
     clamp_or_default,
     format_params,
     normalize_size,
     parse_aspect,
-    parse_model_preset,
-    parse_range,
 )
 from .core.provider_client import generate_with_provider
 from .core.providers import (
@@ -183,7 +175,10 @@ class ModelScopeImagePlugin(Star):
         self.default_provider = default_provider
         self.modelscope_position = modelscope_position(config.get("modelscope_position"), self.providers)
         self.api_key = str(config.get("api_key") or "").strip()
-        self.model = str(config.get("model") or "").strip()
+        self.model_rows, self.models = read_models(config)
+        default = next(iter(self.models.values()))
+        self.model = default.model
+        self.p_size = default.size
         self.api_url = str(
             config.get("api_url") or DEFAULT_MODELSCOPE_URL
         ).rstrip("/") + "/"
@@ -200,53 +195,6 @@ class ModelScopeImagePlugin(Star):
             clamp_or_default(config.get("timeout_seconds"), 30, 3600, 280)
         )
 
-        if not self.model:
-            raise ValueError("绘图模型必须配置")
-        if not MODEL_ID_RE.match(self.model):
-            raise ValueError(f"绘图模型 ID 格式不对（应为 作者/名称）：{self.model!r}")
-
-        # ---- 步数区间：不同模型上限不同，默认按 50 兜底 ----
-        step_lo, step_hi = parse_range(
-            config.get("steps_range"), (STEP_MIN, STEP_MAX), integer=True
-        )
-        self.step_min: int = max(1, int(step_lo))
-        self.step_max: int = max(self.step_min, int(step_hi))
-
-        # ---- 尺寸区间：官方按模型家族区分上限（SD系列/FLUX/Qwen-Image/...），
-        # 做成可配置，默认沿用 SD 系列的 64-2048 ----
-        size_lo, size_hi = parse_range(
-            config.get("size_range"), (SIZE_MIN, SIZE_MAX), integer=True
-        )
-        self.size_min: int = max(1, int(size_lo))
-        self.size_max: int = max(self.size_min, int(size_hi))
-
-        # ---- 引导系数区间 ----
-        guid_lo, guid_hi = parse_range(config.get("guidance_range"), (GUID_MIN, GUID_MAX))
-        self.guid_min: float = max(0.1, guid_lo)
-        self.guid_max: float = max(self.guid_min, guid_hi)
-
-        # ---- 尺寸：配置默认值 → 推荐参数覆盖 ----
-        self.default_size = self._norm_size(config.get("size"), "1024x1024")
-
-        # ---- 模型推荐参数 ----
-        preset_vals, self.preset_notes = parse_model_preset(config.get("model_preset", ""))
-        self.p_size = self._norm_size(preset_vals.get("size"), self.default_size)
-        self.p_steps = int(
-            clamp_or_default(
-                preset_vals.get("steps"), self.step_min, self.step_max,
-                max(self.step_min, min(DEFAULT_STEPS, self.step_max)),
-            )
-        )
-        self.p_guidance = clamp_or_default(
-            preset_vals.get("guidance"), self.guid_min, self.guid_max,
-            max(self.guid_min, min(DEFAULT_GUIDANCE, self.guid_max)),
-        )
-        self.p_negative = str(
-            preset_vals.get("negative_prompt")
-            or config.get("default_negative_prompt")
-            or ""
-        ).strip()
-
         if hasattr(self, "_api_image_tool"):
             self._api_image_tool.description, self._api_image_tool.parameters = (
                 tool_schema.build_api_tool_schema(self.active_provider.protocol)
@@ -254,9 +202,9 @@ class ModelScopeImagePlugin(Star):
 
         logger.info(
             "模型=%s｜默认 %s(%s-%s)｜%s步(%s-%s)｜CFG %.1f(%s-%s)｜负向词 %s 个字符",
-            self.model, self.p_size, self.size_min, self.size_max,
-            self.p_steps, self.step_min, self.step_max,
-            self.p_guidance, self.guid_min, self.guid_max, len(self.p_negative),
+            self.model, self.p_size, default.size_min, default.size_max,
+            default.steps, default.step_min, default.step_max,
+            default.guidance, default.guid_min, default.guid_max, len(default.negative),
         )
 
     # ================================================================ 工具描述
@@ -292,15 +240,24 @@ class ModelScopeImagePlugin(Star):
         tool = req.func_tool.get_tool(active.name)
         if tool is not None:
             tool.is_background_task = True
-            tool.description = active.description
-            tool.parameters = active.parameters
+            # 只修改本次请求的工具描述，API 生图不读取魔搭白名单。
+            if active.name == tool_schema.IMAGE_TOOL_NAME:
+                entries = self._load_lora_store().get("entries", [])
+                choices = [
+                    {
+                        "model": model.model, "note": model.note,
+                        "loras": [{"alias": e["alias"], "note": e.get("note", "")}
+                                  for e in usable_loras(entries, model.model)],
+                    }
+                    for model in self.models.values()
+                ]
+                tool.description, tool.parameters = tool_schema.build_image_tool_schema(choices)
+            else:
+                tool.description, tool.parameters = active.description, active.parameters
 
     # ================================================================== 归一化
     def _parse_aspect(self, raw: Any) -> str:
         return parse_aspect(raw)
-
-    def _norm_size(self, raw: Any, fallback: str = "1024x1024") -> str:
-        return normalize_size(raw, fallback, self.size_min, self.size_max)
 
     # ---------------------------------------------------------------- LoRA 白名单
     def _lora_store_path(self):
@@ -312,9 +269,9 @@ class ModelScopeImagePlugin(Star):
     def _save_lora_store(self, data: dict) -> None:
         save_lora_store(self._lora_store_path(), data)
 
-    def _usable_loras(self) -> list[dict]:
+    def _usable_loras(self, model: str = "") -> list[dict]:
         """当前绘图模型可用的白名单条目（enabled 且 base_model 匹配）。"""
-        return usable_loras(self._load_lora_store().get("entries", []), self.model)
+        return usable_loras(self._load_lora_store().get("entries", []), model or self.model)
 
     async def save_image_history(
         self, image_data: bytes | str, mime: str, source: str, prompt: str, params: dict,
@@ -401,6 +358,7 @@ class ModelScopeImagePlugin(Star):
         api_timeout_seconds: int | None = None,
         reference_images: tuple[ReferenceImage, ...] = (),
         operation: str = "generate",
+        modelscope_model: str = "",
     ) -> tuple[str | tuple[bytes, str], dict]:
         """使用默认接口出图，接口故障时按配置顺序尝试备用接口。"""
         prompt = (prompt or "").strip()
@@ -412,6 +370,8 @@ class ModelScopeImagePlugin(Star):
             )
         if operation not in ("generate", "reference", "edit") or bool(reference_images) != (operation != "generate"):
             raise ValueError("参考图生图或修改图片需要至少一张参考图。")
+        if modelscope_model and modelscope_model not in self.models:
+            raise ValueError("所选魔搭模型已被移除，请重新选择。")
         order = self.provider_order()
         if provider_id:
             selected = next((item for item in order if item.id == provider_id), None)
@@ -443,6 +403,7 @@ class ModelScopeImagePlugin(Star):
                         prompt, legacy_size, steps if index == 0 and isinstance(steps, int) else 0,
                         guidance if index == 0 else 0, seed if index == 0 else -1,
                         negative_prompt if index == 0 else "", lora_names if index == 0 else "",
+                        settings=self.models[modelscope_model or self.model],
                         retry=index + 1 == len(providers),
                     )
                     if index + 1 < len(providers):
@@ -481,9 +442,9 @@ class ModelScopeImagePlugin(Star):
 
     async def _generate_modelscope(
         self, prompt: str, size: str, steps: int, guidance: float, seed: int,
-        negative_prompt: str, lora_names: str, *, retry: bool,
+        negative_prompt: str, lora_names: str, *, settings: ModelSettings, retry: bool,
     ) -> tuple[str, dict]:
-        model, api_url, api_key = self.model, self.api_url, self.api_key
+        model, api_url, api_key = settings.model, self.api_url, self.api_key
         timeout_seconds = self.timeout_seconds
 
         try:
@@ -491,7 +452,7 @@ class ModelScopeImagePlugin(Star):
         except (TypeError, ValueError):
             seed_i = -1
 
-        neg = (negative_prompt or "").strip() or self.p_negative
+        neg = (negative_prompt or "").strip() or settings.negative
         if len(neg) > NEGATIVE_PROMPT_MAX_LEN:
             logger.warning(
                 "negative_prompt 超过 %d 字符（原长 %d），已截断",
@@ -502,10 +463,10 @@ class ModelScopeImagePlugin(Star):
         # 与 seed 无关的参数先算好，重试时只换 seed，其他参数原样复用
         base = {
             "model": model,
-            "size": self._norm_size(size, self.p_size),
-            "steps": int(clamp_or_default(steps, self.step_min, self.step_max, self.p_steps)),
+            "size": normalize_size(size, settings.size, settings.size_min, settings.size_max),
+            "steps": int(clamp_or_default(steps, settings.step_min, settings.step_max, settings.steps)),
             "guidance": round(
-                clamp_or_default(guidance, self.guid_min, self.guid_max, self.p_guidance), 2
+                clamp_or_default(guidance, settings.guid_min, settings.guid_max, settings.guidance), 2
             ),
             "negative_prompt": neg,
         }
@@ -517,9 +478,8 @@ class ModelScopeImagePlugin(Star):
             for s in str(lora_names or "").replace("，", ",").split(",")
             if s.strip()
         ]
-        loras_dict, skipped = select_loras(
-            requested, self._load_lora_store().get("entries", []), model
-        )
+        entries = self._load_lora_store().get("entries", []) if requested else []
+        loras_dict, skipped = select_loras(requested, entries, model)
         if skipped:
             logger.info("忽略不在白名单中的 LoRA：%s", skipped)
         # 官方格式：单个 = 字符串；多个 = {Model-Id: 权重}，和=1.0
@@ -625,19 +585,32 @@ class ModelScopeImagePlugin(Star):
         operation: str = "generate",
         reference_source: str = "auto",
         resolution_tier: str = "",
+        model: str = "",
     ) -> ToolExecResult:
         """执行框架托管的后台出图，将结果交回框架通知用户。"""
-        if options_only and self.active_provider.protocol == LEGACY_PROVIDER:
+        is_modelscope = self.active_provider.protocol == LEGACY_PROVIDER
+        if not is_modelscope and (model or options_only or lora_names):
+            return json.dumps({"ok": False, "reason": "unsupported_api_options"})
+        if is_modelscope and (not isinstance(model, str) or (model and model not in self.models)):
+            return json.dumps({
+                "ok": False, "reason": "unknown_model", "available_models": list(self.models),
+                "instruction": "Choose a configured model ID and use only its own LoRAs.",
+            }, ensure_ascii=False)
+        selected = self.models[model or self.model]
+        if options_only:
             return json.dumps({
                 "ok": True,
                 "status": "options",
-                "model": self.model,
-                "defaults": {"size": self.p_size, "steps": self.p_steps, "guidance": self.p_guidance},
-                "ranges": {"steps": [self.step_min, self.step_max], "guidance": [self.guid_min, self.guid_max]},
-                "notes": self.preset_notes,
+                "model": selected.model,
+                "model_note": selected.note,
+                "defaults": {"size": selected.size, "steps": selected.steps, "guidance": selected.guidance},
+                "ranges": {"steps": [selected.step_min, selected.step_max],
+                           "size": [selected.size_min, selected.size_max],
+                           "guidance": [selected.guid_min, selected.guid_max]},
+                "notes": selected.preset_notes,
                 "available_loras": [
                     {key: entry.get(key) for key in ("alias", "note", "default_weight")}
-                    for entry in self._usable_loras()
+                    for entry in self._usable_loras(selected.model)
                 ],
                 "max_images_per_call": self.max_images_per_call,
                 "instruction": "If user requested an image, call this tool with a prompt and omit options_only.",
@@ -701,13 +674,13 @@ class ModelScopeImagePlugin(Star):
         requested_loras = [
             s.strip() for s in str(lora_names or "").replace("，", ",").split(",") if s.strip()
         ]
-        loras_matched: list[str] = []
-        if requested_loras and self.active_provider.protocol == LEGACY_PROVIDER:
+        if requested_loras and is_modelscope:
+            entries = self._load_lora_store().get("entries", [])
             accepted, not_found, overflow = classify_lora_request(
-                requested_loras, self._load_lora_store().get("entries", []), self.model
+                requested_loras, entries, selected.model
             )
             if not_found or overflow:
-                usable = self._usable_loras()
+                usable = usable_loras(entries, selected.model)
                 parts = []
                 if not_found:
                     parts.append(
@@ -735,6 +708,7 @@ class ModelScopeImagePlugin(Star):
                     {
                         "ok": False,
                         "reason": "lora_rejected",
+                        "model": selected.model,
                         "invalid_loras": not_found,
                         "overflow_loras": overflow,
                         "accepted_loras": accepted,
@@ -745,12 +719,13 @@ class ModelScopeImagePlugin(Star):
                     },
                     ensure_ascii=False,
                 )
-            loras_matched = accepted
 
         options: dict[str, Any] = {
             "aspect": aspect, "steps": steps, "guidance": guidance, "seed": seed,
             "negative_prompt": negative_prompt, "lora_names": lora_names,
         }
+        if is_modelscope:
+            options["modelscope_model"] = selected.model
         if quality:
             options["quality"] = quality
         if resolution_tier and self.active_provider.protocol == "imagifly":
@@ -772,7 +747,7 @@ class ModelScopeImagePlugin(Star):
                 failure = describe_draw_failure(exc)
                 break
             result, image = await self._tool_image_result(
-                event, prompt, generated, used, loras_matched, session, view_images=view_images,
+                event, prompt, generated, used, session, view_images=view_images,
             )
             results.append(result)
             if image is not None:
@@ -805,11 +780,11 @@ class ModelScopeImagePlugin(Star):
             return summary
         return CallToolResult(content=[TextContent(type="text", text=summary), *images])
 
-    async def _tool_image_result(self, event, prompt, generated, used, loras_matched, session, *, view_images):
+    async def _tool_image_result(self, event, prompt, generated, used, session, *, view_images):
         result = {
             "ok": True,
             "status": "succeeded",
-            "loras": loras_matched if used.get("protocol", LEGACY_PROVIDER) == LEGACY_PROVIDER else [],
+            "loras": used.get("loras", []) if used.get("protocol", LEGACY_PROVIDER) == LEGACY_PROVIDER else [],
         }
         if self.show_params:
             result["parameters"] = used

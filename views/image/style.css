@@ -199,6 +199,31 @@ textarea.tall { min-height: 132px; font-family: ui-monospace, Menlo, Consolas, m
 .switch { display: flex; align-items: center; gap: 8px; font-size: 13px; padding-top: 6px; }
 .switch input { width: auto; }
 .switch > span { color: var(--muted); font-size: 12px; }
+.llm-visibility {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; cursor: pointer;
+}
+.llm-visibility-copy { display: grid; gap: 4px; min-width: 0; }
+.llm-visibility-copy > span { color: var(--muted); font-size: 13px; }
+.llm-visibility input {
+  appearance: none; flex: 0 0 46px; width: 46px; height: 26px; padding: 3px; margin: 0;
+  border: 0; border-radius: 99px; background: var(--muted); cursor: pointer;
+  transition: background-color .16s ease;
+}
+.llm-visibility input::before {
+  content: ""; display: block; width: 20px; height: 20px; border-radius: 50%;
+  background: white; box-shadow: 0 1px 3px rgba(0,0,0,.22); transition: transform .16s ease;
+}
+.llm-visibility input:checked { background: var(--accent); }
+.llm-visibility input:checked::before { transform: translateX(20px); }
+.llm-visibility input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.llm-visibility input:disabled { opacity: .5; cursor: wait; }
+@media (prefers-reduced-motion: reduce) {
+  .llm-visibility input, .llm-visibility input::before { transition: none; }
+}
+@media (forced-colors: active) {
+  .llm-visibility input { appearance: auto; }
+  .llm-visibility input::before { display: none; }
+}
 button.primary {
   width: 100%; margin-top: 14px; padding: 12px; border: 0; border-radius: 9px;
   cursor: pointer; background: var(--accent); color: #fff;
@@ -265,6 +290,20 @@ pre {
 .provider-row .field { min-width: 0; }
 .modelscope-settings h2 { margin: 0; }
 .modelscope-settings > .grid { margin-top: 14px; }
+.modelscope-settings .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.ms-model-editor, .ms-common { border-top: 1px solid var(--border); padding-top: 14px; }
+.ms-model-editor h3, .ms-common { margin: 0; font-size: 15px; }
+.ms-model-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+.ms-model-actions select { flex: 1 1 220px; min-width: 0; }
+.ms-model-actions button { white-space: nowrap; }
+#ms_status, #test_model_note { overflow-wrap: anywhere; }
+#test_model, #lora_model { width: 100%; min-width: 0; }
+#test_model_note:empty { display: none; }
+#c_model_note { min-height: 64px; }
+@media (max-width: 580px) {
+  .modelscope-settings .grid { grid-template-columns: minmax(0, 1fr); }
+  .ms-model-actions select { flex-basis: 100%; }
+}
 .provider-model-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
 .provider-model-controls label { flex: 1 1 140px; }
 .provider-model-controls button { min-height: 40px; white-space: nowrap; }
