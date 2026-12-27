@@ -28,12 +28,16 @@ SIZE_RE = re.compile(r"^\s*(\d{2,4})\s*[xX*×]\s*(\d{2,4})\s*$")
 RANGE_RE = re.compile(r"^\s*([\d.]+)\s*[-~]\s*([\d.]+)\s*$")
 
 # ------------------------------------------------------------------ LoRA 白名单
-# ModelScope loras 字段官方约束：单次最多 6 个、多 LoRA 权重和必须 = 1.0。
-# 插件层再收紧：单次最多 3 个；白名单总量 10 条（存 plugin_data，视图管理）。
+# ModelScope 的 loras 字段：字符串表示单个 LoRA（权重按 1.0），字典 {Model-Id: 权重} 可传单个或
+# 多个 LoRA 的权重。官方约束：多 LoRA 权重总和须为 1.0、最多 6 个；单个 LoRA 权重不应超过 1.0。
+# 权重过低（低于 0.4）会导致 LoRA 完全不生效，因此插件层把可设置范围统一夹取到 0.4~1.0，
+# 并在发送多个 LoRA 前按比例归一化到总和 1.0。
+# 官方接口上限 6 个；插件层收紧为单次最多 3 个，每个模型白名单最多 10 条（存 plugin_data）。
 LORA_MAX_PER_CALL = 3
 LORA_MAX_ENTRIES = 10
-LORA_WEIGHT_SUM = 1.0
-LORA_MIN_WEIGHT = 0.05
+LORA_DEFAULT_WEIGHT = 1.0
+LORA_MIN_WEIGHT = 0.4
+LORA_MAX_WEIGHT = 1.0
 
 # ------------------------------------------------------------------ 失败重试
 # 魔搭出图任务失败（task_status=FAILED）多半是服务端临时故障，换一次种子重试常能过。

@@ -27,8 +27,10 @@ from .core.constants import (
     DEFAULT_IMAGES_PER_CALL_LIMIT,
     DEFAULT_STEPS,
     GENERATE_MAX_ATTEMPTS,
+    LORA_DEFAULT_WEIGHT,
     LORA_MAX_PER_CALL,
-    LORA_WEIGHT_SUM,
+    LORA_MAX_WEIGHT,
+    LORA_MIN_WEIGHT,
     MAX_IMAGES_PER_CALL,
     MAX_REFERENCE_IMAGES,
     NEGATIVE_PROMPT_MAX_LEN,
@@ -47,8 +49,10 @@ from .core.image_result import (
 )
 from .core.lora_store import (
     classify_lora_request,
+    entry_default_weight,
     load_lora_store,
     lora_store_path,
+    parse_lora_weight_overrides,
     save_lora_store,
     select_loras,
     usable_loras,
@@ -270,7 +274,7 @@ class ModelScopeImagePlugin(Star):
             tool.is_background_task = True
             # 只修改本次请求的工具描述，API 生图不读取魔搭白名单。
             if active.name == tool_schema.IMAGE_TOOL_NAME:
-                choices = self._model_choices()
+                choices = self._model_choices(weights=True)
                 tool.description, tool.parameters = tool_schema.build_image_tool_schema(choices)
             else:
                 tool.description, tool.parameters = active.description, active.parameters
@@ -299,7 +303,7 @@ class ModelScopeImagePlugin(Star):
         for entry in entries:
             item = {"alias": entry["alias"], "note": entry.get("note", "")}
             if weights:
-                item["default_weight"] = entry.get("default_weight") or LORA_WEIGHT_SUM
+                item["default_weight"] = entry_default_weight(entry)
             options.append(item)
         return options
 
@@ -400,6 +404,7 @@ class ModelScopeImagePlugin(Star):
         reference_images: tuple[ReferenceImage, ...] = (),
         operation: str = "generate",
         modelscope_model: str = "",
+        lora_weights: dict[str, float] | None = None,
     ) -> tuple[str | tuple[bytes, str], dict]:
         """使用默认接口出图，接口故障时按配置顺序尝试备用接口。"""
         prompt = (prompt or "").strip()
@@ -446,6 +451,7 @@ class ModelScopeImagePlugin(Star):
                         negative_prompt if index == 0 else "", lora_names if index == 0 else "",
                         settings=self.models[modelscope_model or self.model],
                         retry=index + 1 == len(providers),
+                        lora_weights=lora_weights if index == 0 else None,
                     )
                     if index + 1 < len(providers):
                         try:
@@ -484,6 +490,7 @@ class ModelScopeImagePlugin(Star):
     async def _generate_modelscope(
         self, prompt: str, size: str, steps: int, guidance: float, seed: int,
         negative_prompt: str, lora_names: str, *, settings: ModelSettings, retry: bool,
+        lora_weights: dict[str, float] | None = None,
     ) -> tuple[str, dict]:
         model, api_url, api_key = settings.model, self.api_url, self.api_key
         timeout_seconds = self.timeout_seconds
@@ -514,24 +521,27 @@ class ModelScopeImagePlugin(Star):
 
         # LoRA：硬白名单——LLM 给的名称只与白名单匹配，匹配不上直接丢弃，
         # 列表外的 Model-Id 物理上进不了请求体。
+        overrides = dict(lora_weights or {})
         requested = [
             s.strip()
             for s in str(lora_names or "").replace("，", ",").split(",")
             if s.strip()
         ]
-        entries = self._load_lora_store().get("entries", []) if requested else []
-        loras_dict, skipped = select_loras(requested, entries, model)
+        entries = self._load_lora_store().get("entries", []) if (requested or overrides) else []
+        loras_dict, skipped = select_loras(requested, entries, model, weight_overrides=overrides)
         if skipped:
             logger.info("忽略不在白名单中的 LoRA：%s", skipped)
-        # 官方格式：单个 = 字符串；多个 = {Model-Id: 权重}，和=1.0
-        loras_payload = (
-            (next(iter(loras_dict)) if len(loras_dict) == 1 else loras_dict)
-            if loras_dict
-            else None
-        )
+        # 魔搭 loras 格式：字符串表示单个 LoRA（权重 1.0）；要指定非 1.0 权重（含单个）
+        # 或叠加多个 LoRA 时必须传 {Model-Id: 权重} 字典。单个 LoRA 权重保留在 0.4~1.0；
+        # 多个 LoRA 已由 select_loras() 按比例归一化到总和 1.0（官方接口约束）。
+        loras_payload: str | dict[str, float] | None = None
+        if len(loras_dict) == 1 and next(iter(loras_dict.values())) == LORA_DEFAULT_WEIGHT:
+            loras_payload = next(iter(loras_dict))
+        elif loras_dict:
+            loras_payload = loras_dict
         base["loras"] = list(loras_dict.keys())
-        if isinstance(loras_payload, dict):
-            base["lora_weights"] = loras_payload
+        if loras_dict:
+            base["lora_weights"] = dict(loras_dict)
 
         deadline = time.monotonic() + timeout_seconds
         # aiohttp 的 total 比自身 deadline 略大，保证插件自己的超时先触发（能给出友好提示）
@@ -565,7 +575,7 @@ class ModelScopeImagePlugin(Star):
                 "出图 size=%s steps=%s guidance=%s seed=%s neg=%s loras=%s%s",
                 used["size"], used["steps"], used["guidance"], used["seed"],
                 "有" if used["negative_prompt"] else "无",
-                used["loras"] or "无",
+                used.get("lora_weights") or "无",
                 f"｜第 {attempt}/{max_attempts} 次" if attempt > 1 else "",
             )
 
@@ -627,8 +637,10 @@ class ModelScopeImagePlugin(Star):
             "default_model": self.model,
             "max_images_per_call": self.max_images_per_call,
             "max_loras_per_call": LORA_MAX_PER_CALL,
+            "lora_weight_range": [LORA_MIN_WEIGHT, LORA_MAX_WEIGHT],
             "instruction": f"If the user requested an image, call {tool_schema.IMAGE_TOOL_NAME} "
-                           "with a non-empty prompt, the chosen model and optionally its own LoRA aliases.",
+                           "with a non-empty prompt, the chosen model and optionally its own LoRA aliases "
+                           "(lora_names) and/or per-LoRA weights (lora_weights).",
         }
         if not model:
             return json.dumps({
@@ -663,10 +675,11 @@ class ModelScopeImagePlugin(Star):
         reference_source: str = "auto",
         resolution_tier: str = "",
         model: str = "",
+        lora_weights: Any = None,
     ) -> ToolExecResult:
         """执行框架托管的后台出图，将结果交回框架通知用户。"""
         is_modelscope = self.active_provider.protocol == LEGACY_PROVIDER
-        if not is_modelscope and (model or lora_names):
+        if not is_modelscope and (model or lora_names or lora_weights):
             return json.dumps({"ok": False, "reason": "unsupported_api_options"})
         if is_modelscope and (not isinstance(model, str) or (model and model not in self.models)):
             return self._unknown_model()
@@ -727,9 +740,30 @@ class ModelScopeImagePlugin(Star):
         # 被说成"不存在"，LLM 可能会误判成那几个名字本身有问题，换一批根本不
         # 在白名单里的名字再试，陷入死循环。只要有任何一类问题，就直接拒绝
         # 这次调用、不提交生成任务，按真实原因回告 LLM 自行纠正后再调用。
+        weight_overrides, invalid_weights = parse_lora_weight_overrides(lora_weights)
+        if invalid_weights and is_modelscope:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "reason": "invalid_lora_weight",
+                    "invalid_weights": invalid_weights,
+                    "weight_range": [LORA_MIN_WEIGHT, LORA_MAX_WEIGHT],
+                    "instruction": (
+                        f"Each lora_weights weight must be a number between {LORA_MIN_WEIGHT} and "
+                        f"{LORA_MAX_WEIGHT} (for example 0.8). Lower values are raised to "
+                        f"{LORA_MIN_WEIGHT} automatically because lower weights may not take effect. "
+                        "Draw was NOT executed. Call "
+                        f"{tool_schema.IMAGE_TOOL_NAME} again with numeric weights."
+                    ),
+                },
+                ensure_ascii=False,
+            )
         requested_loras = [
             s.strip() for s in str(lora_names or "").replace("，", ",").split(",") if s.strip()
         ]
+        for key in weight_overrides:
+            if key.lower() not in {s.lower() for s in requested_loras}:
+                requested_loras.append(key)
         if requested_loras and is_modelscope:
             entries = self._load_lora_store().get("entries", [])
             accepted, not_found, overflow = classify_lora_request(
@@ -740,7 +774,7 @@ class ModelScopeImagePlugin(Star):
                 parts = []
                 if not_found:
                     parts.append(
-                        "These lora_names do not exist for the current "
+                        "These LoRA names do not exist for the current "
                         "model (renamed, removed, or bound to a different "
                         f"base model): {', '.join(not_found)}."
                     )
@@ -754,8 +788,8 @@ class ModelScopeImagePlugin(Star):
                 parts.append("Draw was NOT executed.")
                 parts.append(
                     f"Call llm_modelscope_generate_image again with at most {LORA_MAX_PER_CALL} "
-                    "lora_names, using only names from available_loras "
-                    "above."
+                    "LoRAs total across lora_names and lora_weights, using only names from "
+                    "available_loras above."
                     if usable
                     else "No LoRA is currently available for this model — "
                     "call llm_modelscope_generate_image again without lora_names."
@@ -782,6 +816,7 @@ class ModelScopeImagePlugin(Star):
         }
         if is_modelscope:
             options["modelscope_model"] = selected.model
+            options["lora_weights"] = weight_overrides
         if quality:
             options["quality"] = quality
         if resolution_tier and self.active_provider.protocol == "imagifly":
@@ -894,7 +929,7 @@ class ModelScopeImagePlugin(Star):
             result["instruction"] = "Image generation succeeded, but delivery to the chat failed."
         else:
             result["image_sent"] = True
-            result["instruction"] = "The image has already been delivered to the user."
+            result["instruction"] = "The image has already been delivered to the user. Do not resend the image itself; any text-only commentary must still be sent via send_message_to_user."
 
     # ================================================================ 命令模式
     @filter.command(COMMAND_NAME)

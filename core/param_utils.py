@@ -145,5 +145,10 @@ def format_params(used: dict) -> str:
     if used.get("model"):
         line = f"{used['model']}｜{line}"
     if used.get("loras"):
-        line += f"｜LoRA {'+'.join(used['loras'])}"
+        weights = used.get("lora_weights") or {}
+        labels = [
+            f"{mid}({weights[mid]:g})" if mid in weights else str(mid)
+            for mid in used["loras"]
+        ]
+        line += f"｜LoRA {'+'.join(labels)}"
     return line + "\n"

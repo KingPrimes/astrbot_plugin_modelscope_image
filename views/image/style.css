@@ -189,6 +189,19 @@ textarea.tall { min-height: 132px; font-family: ui-monospace, Menlo, Consolas, m
 .lora-row input[type="checkbox"] { flex: 0 0 auto; width: auto; }
 .lora-row button { flex: 0 0 auto; }
 .chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 7px; }
+.lora-weights { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.lora-weights:empty { display: none; }
+.lora-weight-row {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 8px 11px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface-2, rgba(127, 127, 127, 0.06));
+}
+.lora-weight-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.lora-weight-name { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lora-weight-reset { font-size: 11px; padding: 2px 8px; }
+.lora-weight-controls { display: flex; align-items: center; gap: 10px; }
+.lora-weight-controls input[type="range"] { flex: 1; accent-color: var(--accent); margin: 0; cursor: pointer; }
+.lora-weight-controls input[type="number"] { flex: 0 0 76px; width: 76px; }
 .chip {
   padding: 4px 11px; border-radius: 999px; cursor: pointer;
   border: 1px solid var(--border); background: transparent; color: var(--text);

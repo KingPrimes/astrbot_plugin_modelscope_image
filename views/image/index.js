@@ -5,6 +5,7 @@
   let guidMin = 1, guidMax = 20;
   let currentModel = '';
   let selectedTestLoras = [];
+  let selectedTestLoraWeights = {};
   let selectedModel = null;
   let browsingLoras = false;
   let catalogScope = null;
@@ -982,6 +983,27 @@
   let savedLoraEntries = [];
   let loraMaxEntries = 10;
 
+  const LORA_MIN_WEIGHT = 0.4;
+  const LORA_MAX_WEIGHT = 1;
+  const LORA_DEFAULT_WEIGHT = 1;
+
+  function clampLoraWeight(value, fallback = LORA_DEFAULT_WEIGHT) {
+    if (value === '' || value == null) return fallback;
+    const num = Number(value);
+    if (!Number.isFinite(num)) return fallback;
+    return Math.round(Math.min(LORA_MAX_WEIGHT, Math.max(LORA_MIN_WEIGHT, num)) * 10000) / 10000;
+  }
+
+  function defaultLoraWeight(alias) {
+    const entry = savedLoraEntries.find((item) => item.alias === alias);
+    return clampLoraWeight(entry?.default_weight ?? LORA_DEFAULT_WEIGHT);
+  }
+
+  function formatLoraWeights(ids, weights) {
+    if (!Array.isArray(ids) || !ids.length) return '';
+    return ids.map((id) => (weights && weights[id] != null ? `${id}(${weights[id]})` : id)).join(' + ');
+  }
+
   function setLoraEntries(entries) {
     savedLoraEntries = (entries || []).filter((entry) => entry.base_model === currentModel);
     loraEntries = savedLoraEntries.map((entry) => ({ ...entry }));
@@ -1004,6 +1026,7 @@
     const request = ++loraRequest;
     currentModel = model;
     selectedTestLoras = [];
+    selectedTestLoraWeights = {};
     setLoraEntries([]);
     for (const id of ['lora_id', 'lora_alias', 'lora_note']) $(id).value = '';
     $('lora_weight').value = '1.0';
@@ -1042,7 +1065,7 @@
         <input type="checkbox" ${e.enabled !== false ? 'checked' : ''} data-field="enabled" title="启用/停用">
         <input class="lora-f" value="${escapeHtml(e.alias || '')}" data-field="alias" title="风格短名">
         <input class="lora-f lora-id" value="${escapeHtml(e.model_id || '')}" data-field="model_id" title="Model-Id">
-        <input type="number" class="lora-f-num" step="0.05" min="0.05" max="1" value="${escapeHtml(String(e.default_weight ?? 1))}" data-field="default_weight" title="默认权重">
+        <input type="number" class="lora-f-num" step="0.05" min="0.4" max="1" value="${escapeHtml(String(clampLoraWeight(e.default_weight ?? LORA_DEFAULT_WEIGHT)))}" data-field="default_weight" title="默认权重（0.4~1.0，低于 0.4 按 0.4 计）">
         <input class="lora-f" value="${escapeHtml(e.note || '')}" data-field="note" placeholder="备注">
         <button type="button" class="ghost">删</button>
       </div>`).join('');
@@ -1053,7 +1076,7 @@
         input.addEventListener('change', () => {
           let value = input.value;
           if (input.type === 'checkbox') value = input.checked;
-          else if (input.type === 'number') value = Number(value);
+          else if (input.type === 'number') value = input.value.trim() === '' ? null : Number(value);
           entry[input.dataset.field] = value;
         });
       }
@@ -1071,13 +1094,20 @@
     const hint = $('test_lora_hint');
     const usable = savedLoraEntries.filter((e) => e.enabled !== false && e.base_model === currentModel);
     selectedTestLoras = selectedTestLoras.filter((a) => usable.some((e) => e.alias === a));
+    Object.keys(selectedTestLoraWeights).forEach((alias) => {
+      if (!selectedTestLoras.includes(alias)) delete selectedTestLoraWeights[alias];
+    });
+    selectedTestLoras.forEach((alias) => {
+      if (selectedTestLoraWeights[alias] == null) selectedTestLoraWeights[alias] = defaultLoraWeight(alias);
+    });
 
     if (!usable.length) {
       box.innerHTML = '<span class="hint-inline">当前模型没有可用的 LoRA，去「LoRA 白名单」页签添加</span>';
       hint.textContent = '';
+      renderTestLoraWeights();
       return;
     }
-    hint.textContent = '最多选 3 个，不选则不用（已选 ' + selectedTestLoras.length + '/3）';
+    hint.textContent = '最多选 3 个，不选则不用（已选 ' + selectedTestLoras.length + '/3）；权重 0.4~1.0（低于 0.4 按 0.4 计），多个 LoRA 出图时按比例归一化到总和 1.0';
     box.innerHTML = '';
     usable.forEach((e) => {
       const b = document.createElement('button');
@@ -1085,22 +1115,114 @@
       b.className = 'chip' + (selectedTestLoras.includes(e.alias) ? ' on' : '');
       b.setAttribute('aria-pressed', String(selectedTestLoras.includes(e.alias)));
       b.textContent = e.alias;
-      b.title = e.note || e.model_id;
+      b.title = (e.note || e.model_id) + `（默认权重 ${defaultLoraWeight(e.alias)}）`;
       b.onclick = () => {
         const idx = selectedTestLoras.indexOf(e.alias);
         if (idx >= 0) {
           selectedTestLoras.splice(idx, 1);
+          delete selectedTestLoraWeights[e.alias];
         } else if (selectedTestLoras.length >= 3) {
           setMeta('meta', '最多同时选 3 个 LoRA', 'err');
           return;
         } else {
           selectedTestLoras.push(e.alias);
+          selectedTestLoraWeights[e.alias] = defaultLoraWeight(e.alias);
         }
         renderTestLoraChips();
         saveWorkbenchDraft();
       };
       box.appendChild(b);
     });
+    renderTestLoraWeights();
+  }
+
+  function renderTestLoraWeights() {
+    const container = $('test_lora_weights');
+    if (!container) return;
+    const rows = selectedTestLoras.map((alias) => {
+      const entry = savedLoraEntries.find((item) => item.alias === alias);
+      const defWeight = defaultLoraWeight(alias);
+      const weight = clampLoraWeight(selectedTestLoraWeights[alias] ?? defWeight);
+      selectedTestLoraWeights[alias] = weight;
+
+      const row = document.createElement('div');
+      row.className = 'lora-weight-row';
+      row.dataset.loraWeight = alias;
+
+      const head = document.createElement('div');
+      head.className = 'lora-weight-head';
+      const name = document.createElement('span');
+      name.className = 'lora-weight-name';
+      name.textContent = alias;
+      const syncTitle = (value) => {
+        name.title = entry ? `${entry.model_id}（当前权重 ${value}）` : `${alias}（当前权重 ${value}）`;
+      };
+      syncTitle(weight);
+
+      const reset = document.createElement('button');
+      reset.type = 'button';
+      reset.className = 'ghost lora-weight-reset';
+      reset.textContent = `默认 ${defWeight}`;
+      reset.title = '恢复该 LoRA 在白名单中配置的默认权重';
+      head.append(name, reset);
+
+      const controls = document.createElement('div');
+      controls.className = 'lora-weight-controls';
+      const range = document.createElement('input');
+      range.type = 'range';
+      range.className = 'lora-weight-range';
+      range.min = String(LORA_MIN_WEIGHT);
+      range.max = String(LORA_MAX_WEIGHT);
+      range.step = '0.05';
+      range.value = String(weight);
+      range.setAttribute('aria-label', `${alias} 权重滑块`);
+      const num = document.createElement('input');
+      num.type = 'number';
+      num.className = 'lora-weight-number';
+      num.min = String(LORA_MIN_WEIGHT);
+      num.max = String(LORA_MAX_WEIGHT);
+      num.step = '0.05';
+      num.value = String(weight);
+      num.setAttribute('aria-label', `${alias} 权重数值`);
+      controls.append(range, num);
+
+      range.addEventListener('input', () => {
+        const value = clampLoraWeight(range.value, weight);
+        selectedTestLoraWeights[alias] = value;
+        num.value = String(value);
+        syncTitle(value);
+        saveWorkbenchDraft();
+      });
+      num.addEventListener('input', () => {
+        if (num.value.trim() === '') return;
+        const raw = Number(num.value);
+        if (!Number.isFinite(raw) || raw < LORA_MIN_WEIGHT || raw > LORA_MAX_WEIGHT) return;
+        const value = clampLoraWeight(raw, weight);
+        selectedTestLoraWeights[alias] = value;
+        range.value = String(value);
+        syncTitle(value);
+        saveWorkbenchDraft();
+      });
+      num.addEventListener('change', () => {
+        const value = clampLoraWeight(num.value, selectedTestLoraWeights[alias] ?? defWeight);
+        selectedTestLoraWeights[alias] = value;
+        num.value = String(value);
+        range.value = String(value);
+        syncTitle(value);
+        saveWorkbenchDraft();
+      });
+      reset.addEventListener('click', () => {
+        selectedTestLoraWeights[alias] = defWeight;
+        num.value = String(defWeight);
+        range.value = String(defWeight);
+        syncTitle(defWeight);
+        saveWorkbenchDraft();
+      });
+
+      row.append(head, controls);
+      return row;
+    });
+    container.replaceChildren(...rows);
   }
 
   async function saveLoras() {
@@ -1138,7 +1260,7 @@
       model_id: id,
       alias: alias,
       base_model: currentModel,
-      default_weight: Number($('lora_weight').value || 1),
+      default_weight: clampLoraWeight($('lora_weight').value || LORA_DEFAULT_WEIGHT),
       note: $('lora_note').value.trim(),
       enabled: true,
     });
@@ -1189,7 +1311,13 @@
   }
 
   function readWorkbenchDraft() {
-    const draft = { model: currentModel, loras: [...selectedTestLoras] };
+    const draft = {
+      model: currentModel,
+      loras: [...selectedTestLoras],
+      lora_weights: Object.fromEntries(
+        selectedTestLoras.map((alias) => [alias, clampLoraWeight(selectedTestLoraWeights[alias] ?? defaultLoraWeight(alias))]),
+      ),
+    };
     for (const [key, id] of Object.entries(DRAFT_FIELDS)) draft[key] = $(id).value;
     return draft;
   }
@@ -1229,7 +1357,7 @@
       [params.size, params.steps != null ? params.steps + ' 步' : '',
         params.guidance != null ? 'CFG ' + params.guidance : '',
         params.seed != null ? 'Seed ' + params.seed : ''].filter(Boolean).join(' · '),
-      params.loras?.length ? 'LoRA ' + params.loras.join(' + ') : '',
+      formatLoraWeights(params.loras, params.lora_weights) ? 'LoRA ' + formatLoraWeights(params.loras, params.lora_weights) : '',
     ];
     $('params').textContent = lines.filter(Boolean).join('\n');
     $('params').classList.remove('hidden');
@@ -1279,6 +1407,10 @@
         if (typeof draft[key] === 'string') $(id).value = draft[key];
       }
       selectedTestLoras = draft.model === currentModel && Array.isArray(draft.loras) ? draft.loras : [];
+      selectedTestLoraWeights = {};
+      selectedTestLoras.forEach((alias) => {
+        selectedTestLoraWeights[alias] = clampLoraWeight(draft.lora_weights?.[alias] ?? defaultLoraWeight(alias));
+      });
     } catch (e) {
       $('draft_status').textContent = '恢复工作台失败：' + e.message;
     }

@@ -70,6 +70,7 @@
           <fieldset class="workbench-fields workbench-loras" id="lora_fields" data-modelscope-option disabled>
             <legend>LoRA</legend>
             <div class="chips" id="test_lora_chips"></div>
+            <div class="lora-weights" id="test_lora_weights"></div>
             <div class="hint-inline" id="test_lora_hint"></div>
           </fieldset>
         </section>
@@ -365,14 +366,14 @@
           <label class="field"><span>风格短名（给 AI 看，≤16 字）</span>
             <input id="lora_alias" placeholder="赛博朋克风格"></label>
           <label class="field"><span>默认权重</span>
-            <input id="lora_weight" type="number" step="0.05" min="0.05" max="1" value="1.0"></label>
+            <input id="lora_weight" type="number" step="0.05" min="0.4" max="1" value="1.0"></label>
           <label class="field"><span>备注（给 AI 的适用场景说明）</span>
             <input id="lora_note" placeholder="霓虹色调，适合夜景街道"></label>
         </div>
         <div class="row-inline lora-actions">
           <button type="button" class="action-button" id="lora_search" aria-haspopup="dialog" disabled>选择 LoRA</button>
           <button class="ghost" id="lora_add" disabled>添加到列表</button>
-          <span class="hint-inline">单张图最多叠加 3 个，权重自动归一化。仅魔搭绘图工具会向 AI 展示当前模型已启用的风格。</span>
+          <span class="hint-inline">单张图最多叠加 3 个，权重范围 0.4~1.0（低于 0.4 会自动提升到 0.4，避免权重过低导致 LoRA 不生效）；多个 LoRA 出图时按比例归一化到总和 1.0。AI 和「魔搭生图」页可在默认权重基础上临时调整。仅魔搭绘图工具会向 AI 展示当前模型已启用的风格。</span>
         </div>
       </div>
     </div>

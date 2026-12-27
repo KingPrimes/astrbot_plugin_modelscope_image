@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import re
 import time
 from contextvars import Context
@@ -24,8 +25,11 @@ from astrbot.api import logger
 from astrbot.api.web import request
 
 from .constants import (
+    LORA_DEFAULT_WEIGHT,
     LORA_MAX_ENTRIES,
     LORA_MAX_PER_CALL,
+    LORA_MAX_WEIGHT,
+    LORA_MIN_WEIGHT,
     MAX_IMAGE_BYTES,
     MAX_IMAGES_PER_CALL,
     MAX_REFERENCE_IMAGES,
@@ -36,7 +40,7 @@ from .constants import (
 )
 from .image_history import HISTORY_PAGE_SIZE
 from .image_result import ReferenceImage, download_image, validate_reference_image
-from .lora_store import model_loras
+from .lora_store import clamp_lora_weight, model_loras, parse_lora_weight_overrides
 from .model_catalog import (
     CATALOG_PAGE_SIZE,
     CATALOG_URL,
@@ -99,7 +103,7 @@ def _read_draft(data: dict) -> dict:
     raw = data.get("draft")
     if not isinstance(raw, dict):
         raise ValueError("工作台草稿格式无效")
-    draft: dict[str, str | list[str]] = {}
+    draft: dict[str, str | list[str] | dict[str, float]] = {}
     for key, limit in _DRAFT_LIMITS.items():
         value = raw.get(key, "")
         if not isinstance(value, str) or len(value) > limit:
@@ -107,10 +111,31 @@ def _read_draft(data: dict) -> dict:
         draft[key] = value
     loras = raw.get("loras", [])
     if not isinstance(loras, list) or len(loras) > LORA_MAX_PER_CALL or not all(
-        isinstance(alias, str) and len(alias) <= 16 for alias in loras
+        isinstance(alias, str) and 0 < len(alias) <= 16 for alias in loras
     ):
         raise ValueError("工作台 LoRA 选择无效")
     draft["loras"] = loras
+    raw_weights = raw.get("lora_weights") or {}
+    if not isinstance(raw_weights, dict) or len(raw_weights) > LORA_MAX_PER_CALL or not all(
+        isinstance(alias, str) and 0 < len(alias) <= 16 for alias in raw_weights
+    ):
+        raise ValueError("工作台 LoRA 权重格式无效")
+    selected = {alias.casefold() for alias in loras}
+    if any(alias.casefold() not in selected for alias in raw_weights):
+        raise ValueError("工作台 LoRA 权重必须对应已选择的 LoRA")
+    weights: dict[str, float] = {}
+    for alias, value in raw_weights.items():
+        if value is None or isinstance(value, bool):
+            raise ValueError("工作台 LoRA 权重必须是数字")
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("工作台 LoRA 权重必须是数字") from exc
+        if not math.isfinite(number):
+            raise ValueError("工作台 LoRA 权重必须是有限数字")
+        # 0.4~1.0：过低权重可能让 LoRA 不生效，越界统一夹取
+        weights[alias] = clamp_lora_weight(number)
+    draft["lora_weights"] = weights
     return draft
 
 
@@ -509,7 +534,12 @@ class ImageWebApi:
             return _ok({"draft": {}, "revision": 0, "job": None})
         draft = state.draft
         if workspace == LEGACY_PROVIDER and draft and draft.get("model") not in self.plugin.models:
-            draft = {"prompt": draft.get("prompt", ""), "loras": [], "model": self.plugin.model}
+            draft = {
+                "prompt": draft.get("prompt", ""),
+                "loras": [],
+                "lora_weights": {},
+                "model": self.plugin.model,
+            }
         payload = {"draft": draft, "revision": state.revision, "job": state.job}
         if state.result and str(state.result["id"]) != request.query.get("result_id"):
             payload["result"] = state.result
@@ -538,6 +568,7 @@ class ImageWebApi:
             draft["model"] = model
         else:
             draft["loras"] = []
+            draft["lora_weights"] = {}
         state = self._workbenches.setdefault((username, workspace), _Workbench())
         if revision > state.revision:
             state.draft = draft
@@ -664,6 +695,9 @@ class ImageWebApi:
             if not isinstance(items, list) or len(items) > MAX_REFERENCE_IMAGES:
                 return _err(f"每次最多使用 {MAX_REFERENCE_IMAGES} 张参考图。")
             operation = data.get("operation") or "generate"
+            lora_weights, invalid_weights = parse_lora_weight_overrides(data.get("lora_weights"))
+            if invalid_weights:
+                return _err(f"LoRA 权重必须是 {LORA_MIN_WEIGHT}~{LORA_MAX_WEIGHT} 之间的数字")
             refs = await asyncio.to_thread(self._read_references, items) if items else ()
             provider_id = overrides.get("provider_id")
             provider = (next((item for item in p.providers if item.id == provider_id), None)
@@ -683,6 +717,7 @@ class ImageWebApi:
                 seed=_int(data.get("seed"), -1),
                 negative_prompt=str(data.get("negative_prompt", "") or "").strip(),
                 lora_names=str(data.get("lora_names", "") or "").strip(),
+                lora_weights=lora_weights,
                 **({"api_timeout_seconds": timeout_seconds} if timeout_seconds is not None else {}),
                 **({"reference_images": refs, "operation": operation} if refs or operation != "generate" else {}),
                 **overrides,
@@ -816,11 +851,18 @@ class ImageWebApi:
                 return _err(f"{model_id} 缺少 alias（给 AI 看的风格短名）")
             if "," in alias or "，" in alias:
                 return _err("LoRA 风格短名不能包含逗号，多个风格以逗号分隔。")
+            raw_weight = e.get("default_weight", LORA_DEFAULT_WEIGHT)
+            if raw_weight is None or raw_weight == "":
+                raw_weight = LORA_DEFAULT_WEIGHT
+            if isinstance(raw_weight, bool):
+                return _err(f"权重必须是数字：{e.get('default_weight')!r}")
             try:
-                weight = float(e.get("default_weight", 1.0))
+                weight = float(raw_weight)
             except (TypeError, ValueError):
                 return _err(f"权重必须是数字：{e.get('default_weight')!r}")
-            weight = min(1.0, max(0.05, round(weight, 2)))
+            if not math.isfinite(weight):
+                return _err(f"权重必须是有限数字：{raw_weight!r}")
+            weight = clamp_lora_weight(weight)
 
             alias_l = alias.lower()
             id_l = model_id.lower()
