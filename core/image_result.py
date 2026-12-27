@@ -11,9 +11,23 @@ from mcp.types import ImageContent
 from PIL import Image
 
 from .constants import MAX_IMAGE_BYTES
+from .error_text import DrawInputError
 
 type ReferenceImage = tuple[bytes, str]
 _REFERENCE_FORMATS = ("PNG", "JPEG", "WEBP")
+
+
+def describe_download_failure(error: Exception) -> str:
+    """下载异常可能带有完整的临时图片地址，仅保留状态和可操作的原因。"""
+    if isinstance(error, aiohttp.ClientResponseError) and error.status:
+        return f"图片服务器返回 HTTP {error.status}。"
+    if isinstance(error, TimeoutError):
+        return "下载图片超时。"
+    if isinstance(error, aiohttp.ClientError):
+        return "无法连接图片服务器。"
+    if isinstance(error, DrawInputError):
+        return str(error)
+    return "图片编码或格式无效。"
 
 
 def sniff_image_mime(raw: bytes | bytearray, fallback: str = "image/png") -> str:
@@ -35,40 +49,40 @@ async def download_image(url: str) -> tuple[bytes, str]:
     ):
         response.raise_for_status()
         if response.content_length is not None and response.content_length > MAX_IMAGE_BYTES:
-            raise ValueError("图片超过大小上限")
+            raise DrawInputError("图片超过大小上限")
         raw = bytearray()
         async for chunk in response.content.iter_chunked(64 * 1024):
             raw.extend(chunk)
             if len(raw) > MAX_IMAGE_BYTES:
-                raise ValueError("图片超过大小上限")
+                raise DrawInputError("图片超过大小上限")
     return validate_image(bytes(raw))
 
 
 def validate_image(raw: bytes) -> tuple[bytes, str]:
     if len(raw) > MAX_IMAGE_BYTES:
-        raise ValueError("图片超过大小上限")
+        raise DrawInputError("图片超过大小上限")
     mime = sniff_image_mime(raw, fallback="")
     if not mime:
-        raise ValueError("图片为空或不是支持的 PNG、JPEG、WebP 格式")
+        raise DrawInputError("图片为空或不是支持的 PNG、JPEG、WebP 格式")
     return raw, mime
 
 
 def validate_reference_image(data: bytes | str) -> ReferenceImage:
     if isinstance(data, str):
         if len(data) > ((MAX_IMAGE_BYTES + 2) // 3) * 4:
-            raise ValueError("参考图超过 20 MiB。")
+            raise DrawInputError("参考图超过 20 MiB。")
         try:
             data = base64.b64decode(data, validate=True)
         except (ValueError, binascii.Error) as exc:
-            raise ValueError("参考图编码无效。") from exc
+            raise DrawInputError("参考图编码无效。") from exc
     raw, mime = validate_image(data)
     try:
         with Image.open(BytesIO(raw), formats=_REFERENCE_FORMATS) as image:
             if image.width * image.height > 16_777_216 or getattr(image, "is_animated", False):
-                raise ValueError("请使用不超过 1678 万像素的静态参考图。")
+                raise DrawInputError("请使用不超过 1678 万像素的静态参考图。")
             image.verify()
     except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
-        raise ValueError("参考图无法读取，请使用有效的 PNG、JPEG 或 WebP。") from exc
+        raise DrawInputError("参考图无法读取，请使用有效的 PNG、JPEG 或 WebP。") from exc
     return raw, mime
 
 

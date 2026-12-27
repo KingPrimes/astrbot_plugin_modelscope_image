@@ -39,9 +39,11 @@ from .core.constants import (
     RETRY_MIN_REMAINING,
     SEED_MAX,
 )
+from .core.error_text import DrawInputError, sanitize_error_text
 from .core.image_history import ImageHistory
 from .core.image_result import (
     ReferenceImage,
+    describe_download_failure,
     download_image,
     download_image_content,
     make_image_content,
@@ -318,6 +320,10 @@ class ModelScopeImagePlugin(Star):
             for model in self.models.values()
         ]
 
+    def _secret_values(self) -> tuple[str, ...]:
+        """在请求前保存当前密钥，避免运行中更新配置后遗漏旧密钥。"""
+        return (self.api_key, *(item.api_key for item in self.providers))
+
     async def save_image_history(
         self, image_data: bytes | str, mime: str, source: str, prompt: str, params: dict,
     ) -> str | None:
@@ -409,34 +415,35 @@ class ModelScopeImagePlugin(Star):
         """使用默认接口出图，接口故障时按配置顺序尝试备用接口。"""
         prompt = (prompt or "").strip()
         if not prompt:
-            raise ValueError("提示词不能为空")
+            raise DrawInputError("提示词不能为空")
         if len(prompt) > PROMPT_MAX_LEN:
-            raise ValueError(
+            raise DrawInputError(
                 f"提示词长度 {len(prompt)} 字符，超过接口上限 {PROMPT_MAX_LEN}，请精简后再试"
             )
         if operation not in ("generate", "reference", "edit") or bool(reference_images) != (operation != "generate"):
-            raise ValueError("参考图生图或修改图片需要至少一张参考图。")
+            raise DrawInputError("参考图生图或修改图片需要至少一张参考图。")
         if modelscope_model and modelscope_model not in self.models:
-            raise ValueError("所选魔搭模型已被移除，请重新选择。")
+            raise DrawInputError("所选魔搭模型已被移除，请重新选择。")
         order = self.provider_order()
         if provider_id:
             selected = next((item for item in order if item.id == provider_id), None)
             if selected is None:
-                raise ValueError("所选绘图接口已被移除，请重新选择。")
+                raise DrawInputError("所选绘图接口已被移除，请重新选择。")
             order = (selected,)
         providers = [item for item in order if item.api_key]
         if not providers:
-            raise ValueError(_MISSING_API_KEY)
+            raise DrawInputError(_MISSING_API_KEY)
         if reference_images:
             providers = [item for item in providers if item.protocol != LEGACY_PROVIDER]
             if not providers:
-                raise ValueError("请配置支持图片输入的 API 绘图接口。")
+                raise DrawInputError("请配置支持图片输入的 API 绘图接口。")
         if providers[0].protocol == "imagifly":
             if quality and quality not in IMAGIFLY_QUALITIES:
-                raise ValueError("Imagifly 画质必须是 standard 或 high。")
+                raise DrawInputError("Imagifly 画质必须是 standard 或 high。")
         elif quality and quality not in IMAGE_QUALITIES:
-            raise ValueError("画质必须是 auto、low、medium 或 high。")
+            raise DrawInputError("画质必须是 auto、low、medium 或 high。")
         failures = []
+        secrets = self._secret_values()
         default_timeout = self.timeout_seconds
         fallback_aspect = aspect
         if not fallback_aspect and size and size.casefold() != "auto":
@@ -457,7 +464,9 @@ class ModelScopeImagePlugin(Star):
                         try:
                             image = await download_image(image)
                         except (ValueError, aiohttp.ClientError) as exc:
-                            raise GenerateError("无法读取魔搭返回的图片。", retryable=True) from exc
+                            raise GenerateError(
+                                f"无法读取魔搭返回的图片：{describe_download_failure(exc)}", retryable=True
+                            ) from exc
                 else:
                     override_timeout = api_timeout_seconds if index == 0 else None
                     timeout_seconds = override_timeout or provider.timeout_seconds or default_timeout
@@ -480,9 +489,10 @@ class ModelScopeImagePlugin(Star):
                     if isinstance(exc, TimeoutError) and provider.protocol != LEGACY_PROVIDER:
                         raise TimeoutError(f"API 生图超过 {timeout_seconds} 秒，请求已超时。") from exc
                     raise
-                failure = describe_draw_failure(exc)
-                logger.warning("绘图接口「%s」失败：%s", provider.name, failure)
-                failures.append(f"{provider.name}：{failure}")
+                failure = describe_draw_failure(exc, secrets)
+                name = sanitize_error_text(provider.name, secrets, hide_urls=True)
+                logger.warning("绘图接口「%s」失败：%s", name, failure)
+                failures.append(f"{name}：{failure}")
             else:
                 return image, {**used, "provider": provider.name, "protocol": provider.protocol}
         raise GenerateError("所有可用绘图接口均未出图。 " + " ".join(failures))
@@ -493,6 +503,7 @@ class ModelScopeImagePlugin(Star):
         lora_weights: dict[str, float] | None = None,
     ) -> tuple[str, dict]:
         model, api_url, api_key = settings.model, self.api_url, self.api_key
+        secrets = self._secret_values()
         timeout_seconds = self.timeout_seconds
 
         try:
@@ -588,7 +599,7 @@ class ModelScopeImagePlugin(Star):
                 # 自己的 deadline 到了，或 aiohttp 整体超时：预算已花完，再试也只是再等一轮
                 raise
             except aiohttp.ClientError as e:
-                err = GenerateError(f"网络错误：{e}", retryable=True)
+                err = GenerateError(f"网络错误：{describe_draw_failure(e, secrets)}", retryable=True)
             except GenerateError as e:
                 err = e
             else:
@@ -606,13 +617,13 @@ class ModelScopeImagePlugin(Star):
             if remain < RETRY_MIN_REMAINING:
                 logger.warning(
                     "出图失败且剩余预算只剩 %.0f 秒，不再重试：%s",
-                    remain, err,
+                    remain, describe_draw_failure(err, secrets),
                 )
                 raise err
 
             logger.warning(
                 "出图失败（第 %d/%d 次）：%s；%.1f 秒后%s重试",
-                attempt, max_attempts, err, RETRY_DELAY,
+                attempt, max_attempts, describe_draw_failure(err, secrets), RETRY_DELAY,
                 "沿用指定 seed" if pinned_seed is not None else "换 seed",
             )
             await asyncio.sleep(RETRY_DELAY)
@@ -828,14 +839,15 @@ class ModelScopeImagePlugin(Star):
         results, images = [], []
         failure = ""
         for _ in range(count):
+            secrets = self._secret_values()
             try:
                 generated, used = await self._generate(prompt, **options)
             except asyncio.CancelledError:
                 logger.info("后台出图任务已由 AstrBot 取消")
                 raise
             except Exception as exc:  # noqa: BLE001
-                logger.error("后台出图失败：%s", exc)
-                failure = describe_draw_failure(exc)
+                logger.error("后台出图失败：%s", sanitize_error_text(exc, secrets, limit=500, hide_urls=True))
+                failure = describe_draw_failure(exc, secrets)
                 break
             result, image = await self._tool_image_result(
                 event, prompt, generated, used, session, view_images=view_images,
@@ -889,7 +901,7 @@ class ModelScopeImagePlugin(Star):
             try:
                 raw, mime = await download_image(generated) if isinstance(generated, str) else generated
             except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-                logger.warning("下载工具生成的图片以保存历史失败：%s", exc)
+                logger.warning("下载工具生成的图片以保存历史失败：%s", describe_download_failure(exc))
                 return result, None
             image = None
         elif isinstance(generated, str):
@@ -898,10 +910,12 @@ class ModelScopeImagePlugin(Star):
             try:
                 image = await download_image_content(generated)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("出图成功，但无法附加画面供 LLM 查看：%s", exc)
+                detail = describe_download_failure(exc)
+                logger.warning("出图成功，但无法附加画面供 LLM 查看：%s", detail)
                 result["image_attached"] = False
                 result["warning"] = (
                     "The image was generated, but its visual content could not be attached. "
+                    f"Download error: {detail} "
                     "Use image_url to send it; do not claim to have inspected the image."
                 )
                 return result, None
@@ -923,8 +937,8 @@ class ModelScopeImagePlugin(Star):
         chain.chain.append(outgoing)
         try:
             await event.send(chain)
-        except Exception:  # noqa: BLE001
-            logger.exception("尝试发送生成的图片失败")
+        except Exception as exc:  # noqa: BLE001
+            logger.error("尝试发送生成的图片失败（%s）", type(exc).__name__)
             result["image_sent"] = False
             result["instruction"] = "Image generation succeeded, but delivery to the chat failed."
         else:
@@ -946,14 +960,15 @@ class ModelScopeImagePlugin(Star):
             )
             return
 
+        secrets = self._secret_values()
         try:
             generated, used = await self._generate(prompt, **opts)
         except asyncio.CancelledError:
             logger.warning("命令出图被取消（多为工具超时）")
             raise
         except Exception as e:  # noqa: BLE001
-            logger.error("命令出图失败：%s", e)
-            yield event.plain_result(f"出图失败：{e}")
+            logger.error("命令出图失败：%s", sanitize_error_text(e, secrets, limit=500, hide_urls=True))
+            yield event.plain_result(f"出图失败：{describe_draw_failure(e, secrets)}")
             return
 
         session = await self._reference_session(event)
@@ -971,7 +986,7 @@ class ModelScopeImagePlugin(Star):
         try:
             raw, mime = await download_image(generated)
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-            logger.warning("下载命令生成的图片以保存历史失败：%s", exc)
+            logger.warning("下载命令生成的图片以保存历史失败：%s", describe_download_failure(exc))
         else:
             archive_id = await self.save_image_history(raw, mime, "command", prompt, used)
             self._remember_reference(session, archive_id)

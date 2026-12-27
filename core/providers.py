@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from .constants import NEGATIVE_PROMPT_MAX_LEN
+from .error_text import DrawInputError
 
 LEGACY_PROVIDER = "modelscope"
 PROTOCOLS = {
@@ -62,7 +63,7 @@ def imagifly_steps(value: object) -> int | str:
             value = int(value)
     if type(value) is int and value > 0:
         return value
-    raise ValueError("Imagifly 步数请填写正整数、low、standard 或 high。")
+    raise DrawInputError("Imagifly 步数请填写正整数、low、standard 或 high。")
 
 
 def read_timeout_seconds(value: object) -> int | None:
@@ -75,7 +76,7 @@ def read_timeout_seconds(value: object) -> int | None:
     if value is None:
         return None
     if type(value) is not int or not 30 <= value <= 3600:
-        raise ValueError("出图超时必须是 30 到 3600 秒之间的整数。")
+        raise DrawInputError("出图超时必须是 30 到 3600 秒之间的整数。")
     return value
 
 

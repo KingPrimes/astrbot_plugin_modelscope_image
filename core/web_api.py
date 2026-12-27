@@ -38,8 +38,14 @@ from .constants import (
     PLUGIN_NAME,
     PROMPT_MAX_LEN,
 )
+from .error_text import DrawInputError, sanitize_error_text
 from .image_history import HISTORY_PAGE_SIZE
-from .image_result import ReferenceImage, download_image, validate_reference_image
+from .image_result import (
+    ReferenceImage,
+    describe_download_failure,
+    download_image,
+    validate_reference_image,
+)
 from .lora_store import clamp_lora_weight, model_loras, parse_lora_weight_overrides
 from .model_catalog import (
     CATALOG_PAGE_SIZE,
@@ -51,6 +57,7 @@ from .model_catalog import (
     search_catalog,
 )
 from .modelscope_models import MODEL_FIELDS, read_models
+from .ms_client import describe_draw_failure
 from .provider_models import list_provider_models
 from .providers import (
     DEFAULT_MODELSCOPE_URL,
@@ -183,6 +190,13 @@ class ImageWebApi:
         self._lora_scope: tuple[str, dict[str, str], float] | None = None
         self._workbenches: dict[tuple[str, str], _Workbench] = {}
 
+    def _secret_values(self) -> tuple[str, ...]:
+        getter = getattr(self.plugin, "_secret_values", None)
+        return getter() if callable(getter) else ()
+
+    def _error_text(self, error: object, limit: int = 300) -> str:
+        return sanitize_error_text(error, self._secret_values(), limit=limit, hide_urls=True)
+
     def register(self, context) -> None:
         register = getattr(context, "register_web_api", None)
         if register is None:
@@ -293,11 +307,19 @@ class ImageWebApi:
             api_key = provider_api_key(
                 api_key.strip(), identifier, api_url, protocol, self.plugin.providers,
             )
+        except ValueError as exc:
+            return _err(self._error_text(exc))
+
+        # 配置页既能使用保存的密钥，也能用尚未保存的密钥获取模型。
+        secrets = (*self._secret_values(), api_key, page_token)
+        try:
             return _ok(await list_provider_models(api_url, api_key, protocol, models_path, page_token))
         except ValueError as exc:
-            return _err(str(exc))
-        except (aiohttp.ClientError, TimeoutError):
-            return _err("无法连接模型列表接口，可手动填写模型 ID。")
+            return _err(sanitize_error_text(exc, secrets, hide_urls=True))
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            detail = sanitize_error_text(exc, secrets, hide_urls=True)
+            suffix = f"：{detail}" if detail else ""
+            return _err(f"无法连接模型列表接口，可手动填写模型 ID{suffix}")
 
     async def search_models(self) -> dict:
         return await self._search_image_catalog("Checkpoint")
@@ -364,8 +386,9 @@ class ImageWebApi:
                 query.strip(), page=page, page_size=CATALOG_PAGE_SIZE, filters=filters
             )
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-            logger.warning("读取魔搭模型目录失败：%s", exc)
-            return _err("魔搭模型目录暂不可用，可手动填写模型 ID。")
+            logger.warning("读取魔搭模型目录失败：%s", self._error_text(exc, 500))
+            detail = self._error_text(exc)
+            return _err(f"魔搭模型目录暂不可用，可手动填写模型 ID。{detail}".rstrip())
 
         items = [card for record in models if (card := image_model_card(record, model_type))]
         result = {"items": items, "has_more": has_more}
@@ -383,8 +406,9 @@ class ImageWebApi:
         try:
             versions = await image_model_versions()
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-            logger.warning("读取魔搭模型版本失败：%s", exc)
-            return _err("魔搭模型版本暂不可用")
+            logger.warning("读取魔搭模型版本失败：%s", self._error_text(exc, 500))
+            detail = self._error_text(exc)
+            return _err(f"魔搭模型版本暂不可用。{detail}".rstrip())
         return _ok({"versions": versions})
 
     # ── GET config ───────────────────────────────────────
@@ -654,16 +678,16 @@ class ImageWebApi:
         images = []
         for item in items:
             if not isinstance(item, dict):
-                raise ValueError("参考图格式无效。")
+                raise DrawInputError("参考图格式无效。")
             if item.get("type") == "upload" and isinstance(item.get("data"), str):
                 raw = item["data"]
             elif item.get("type") == "history" and isinstance(item.get("id"), str):
                 try:
                     raw = self.plugin.image_history.read_original(item["id"])
                 except OSError as exc:
-                    raise ValueError("所选历史图片已无法读取，请重新选择。") from exc
+                    raise DrawInputError("所选历史图片已无法读取，请重新选择。") from exc
             else:
-                raise ValueError("参考图来源无效。")
+                raise DrawInputError("参考图来源无效。")
             images.append(validate_reference_image(raw))
         return tuple(images)
 
@@ -687,6 +711,7 @@ class ImageWebApi:
                 return default
 
         started = time.monotonic()
+        secrets = self._secret_values()
         try:
             overrides = {key: str(data[key]).strip()
                          for key in ("provider_id", "aspect", "quality") if data.get(key)}
@@ -699,6 +724,8 @@ class ImageWebApi:
             if invalid_weights:
                 return _err(f"LoRA 权重必须是 {LORA_MIN_WEIGHT}~{LORA_MAX_WEIGHT} 之间的数字")
             refs = await asyncio.to_thread(self._read_references, items) if items else ()
+            if items:
+                secrets = self._secret_values()
             provider_id = overrides.get("provider_id")
             provider = (next((item for item in p.providers if item.id == provider_id), None)
                         if provider_id else p.active_provider)
@@ -726,15 +753,16 @@ class ImageWebApi:
             logger.warning("页面出图被取消")
             raise
         except Exception as exc:  # noqa: BLE001 任何失败都要回给页面
-            logger.error("页面出图失败：%s", exc)
-            return _err(str(exc))
+            logger.error("页面出图失败：%s", sanitize_error_text(exc, secrets, limit=500, hide_urls=True))
+            return _err(describe_draw_failure(exc, secrets))
 
         source_url = generated if isinstance(generated, str) else None
         try:
             raw, mime = await download_image(generated) if isinstance(generated, str) else generated
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-            logger.error("下载图片失败：%s", exc)
-            return _err(f"图片下载失败：{exc}", params=used, source_url=source_url)
+            detail = describe_download_failure(exc)
+            logger.error("下载图片失败：%s", detail)
+            return _err(f"图片下载失败：{detail}", params=used)
 
         elapsed = int((time.monotonic() - started) * 1000)
         archive_id = await p.save_image_history(raw, mime, "workbench", prompt, used)

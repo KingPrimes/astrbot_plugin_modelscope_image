@@ -143,8 +143,8 @@ def parse_lora_weight_overrides(raw: Any) -> tuple[dict[str, float], list[str]]:
                 invalid_parts.append(part)
             else:
                 pairs_from_text[key.strip()] = value.strip()
-        weights, invalid = parse_lora_weight_overrides(pairs_from_text)
-        return weights, invalid_parts + invalid
+        parsed_weights, invalid_names = parse_lora_weight_overrides(pairs_from_text)
+        return parsed_weights, invalid_parts + invalid_names
 
     pairs: dict[str, Any] = {}
     structural_invalid: list[str] = []

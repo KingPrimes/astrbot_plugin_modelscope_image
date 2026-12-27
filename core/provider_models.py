@@ -7,6 +7,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 
+from .error_text import error_detail, parse_error_body, read_error_body
 from .providers import IMAGIFLY_TIERS
 
 _MAX_PAGE_BYTES = 4 * 1024 * 1024
@@ -35,7 +36,12 @@ async def list_provider_models(
         if response.status in {404, 405, 501}:
             raise ValueError("该接口未提供所选模型列表，请手动填写模型 ID。")
         if not 200 <= response.status < 300:
-            raise ValueError(f"获取模型失败（HTTP {response.status}），可手动填写模型 ID。")
+            payload, raw_text = parse_error_body(await read_error_body(response))
+            detail = error_detail(payload, raw_text, secrets=(api_key, page_token), limit=240)
+            message = f"获取模型失败（HTTP {response.status}），可手动填写模型 ID。"
+            if detail:
+                message = f"获取模型失败（HTTP {response.status}）：{detail}。可手动填写模型 ID。"
+            raise ValueError(message)
         body = bytearray()
         async for chunk in response.content.iter_chunked(64 * 1024):
             body.extend(chunk)
